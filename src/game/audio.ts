@@ -227,6 +227,51 @@ export class AudioSystem {
     oscillator.onended = () => { oscillator.disconnect(); gain.disconnect() }
   }
 
+  update(speed: number, playing: boolean) {
+    if (!this.ctx || !this.windFilter || !this.ambienceBus) return
+    const now = this.ctx.currentTime
+    this.windFilter.frequency.setTargetAtTime(380 + speed * 34 + (this.scene?.audio.brightness ?? 0.4) * 500, now, 0.18)
+    this.ambienceBus.gain.setTargetAtTime(playing ? 0.12 + speed / 110 : 0.16, now, 0.25)
+  }
+
+  effect(kind: 'jump' | 'land' | 'gate' | 'near' | 'crash') {
+    if (this.muted || this.disposed) return
+    const ctx = this.ensureContext()
+    if (!ctx || !this.master) return
+    const now = ctx.currentTime
+    const gain = ctx.createGain()
+    gain.connect(this.master)
+    if (kind === 'gate' || kind === 'near') {
+      const oscillator = ctx.createOscillator()
+      oscillator.type = 'sine'
+      const base = kind === 'gate' ? 660 : 880
+      oscillator.frequency.setValueAtTime(base, now)
+      oscillator.frequency.exponentialRampToValueAtTime(base * 1.5, now + 0.16)
+      gain.gain.setValueAtTime(0.0001, now)
+      gain.gain.exponentialRampToValueAtTime(0.075, now + 0.015)
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.28)
+      oscillator.connect(gain)
+      oscillator.start(now)
+      oscillator.stop(now + 0.3)
+      oscillator.onended = () => { oscillator.disconnect(); gain.disconnect() }
+      return
+    }
+    const length = Math.floor(ctx.sampleRate * (kind === 'crash' ? 0.65 : 0.28))
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate)
+    const data = buffer.getChannelData(0)
+    for (let i = 0; i < length; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / length, 1.7)
+    const source = ctx.createBufferSource()
+    source.buffer = buffer
+    const filter = ctx.createBiquadFilter()
+    filter.type = kind === 'crash' ? 'lowpass' : 'bandpass'
+    filter.frequency.value = kind === 'jump' ? 1500 : kind === 'land' ? 720 : 280
+    gain.gain.setValueAtTime(kind === 'crash' ? 0.22 : 0.1, now)
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + (kind === 'crash' ? 0.65 : 0.28))
+    source.connect(filter).connect(gain)
+    source.start(now)
+    source.onended = () => { source.disconnect(); filter.disconnect(); gain.disconnect() }
+  }
+
   dispose() {
     if (this.disposed) return
     this.disposed = true

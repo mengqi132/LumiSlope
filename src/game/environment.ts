@@ -1,11 +1,54 @@
 import * as THREE from 'three'
-import { Input } from './input'
-import type { Quality, SceneConfig } from './scenes'
+import { Sky } from 'three/addons/objects/Sky.js'
+import { Input, type TouchControl } from './input'
+import type { GameMode, Quality, SceneConfig } from './scenes'
+import type { AssetId, AssetLibrary } from './assets'
+import { Rider } from './rider'
+import { TerrainSystem } from './terrain'
+import { SnowParticles } from './particles'
+import { RenderPipeline } from './rendering'
+import { RouteGuides } from './guides'
+import { storage } from './storage'
 
-export type WorldView = 'menu' | 'preview'
-export type CameraMode = 'cruise' | 'free'
+export type WorldState = 'menu' | 'playing' | 'paused' | 'gameover' | 'victory'
+export type SoundEvent = 'jump' | 'land' | 'gate' | 'near' | 'crash'
 
-const TAU = Math.PI * 2
+export interface HudSnapshot {
+  state: WorldState
+  score: number
+  distance: number
+  speed: number
+  timeLeft: number
+  combo: number
+  message: string
+  gates: number
+  progress: number
+  bestDistance: number
+  reason: string
+  newBest: boolean
+}
+
+interface CourseEntity {
+  kind: AssetId
+  root: THREE.Group
+  x: number
+  z: number
+  halfWidth: number
+  halfDepth: number
+  height: number
+  role: 'obstacle' | 'gate' | 'ramp' | 'landmark' | 'decor'
+  passed: boolean
+  triggered: boolean
+}
+
+interface WorldCallbacks {
+  onState?: (state: WorldState) => void
+  onHud?: (snapshot: HudSnapshot) => void
+  onSound?: (sound: SoundEvent) => void
+}
+
+const CHALLENGE_DISTANCE = 1200
+const CHALLENGE_TIME = 75
 
 function mulberry32(seed: number) {
   return () => {
@@ -23,48 +66,80 @@ function clamp(value: number, min: number, max: number) {
 export class LumiWorld {
   readonly scene = new THREE.Scene()
   readonly camera: THREE.PerspectiveCamera
-  readonly assetRoot = new THREE.Group()
   readonly input: Input
-
+  readonly rider: Rider
+  private terrain: TerrainSystem
+  private guides: RouteGuides
+  private particles = new SnowParticles()
+  private pipeline: RenderPipeline
+  private courseRoot = new THREE.Group()
+  private decorRoot = new THREE.Group()
+  private skyRoot = new THREE.Group()
+  private lightRoot = new THREE.Group()
+  private entities: CourseEntity[] = []
+  private pools = new Map<AssetId, THREE.Group[]>()
   private config: SceneConfig
-  private environment = new THREE.Group()
-  private sky?: THREE.Mesh
-  private snow?: THREE.Points
-  private snowPositions?: Float32Array
-  private snowCount = 500
+  private callbacks: WorldCallbacks
+  private state: WorldState = 'menu'
+  private mode: GameMode = 'endless'
+  private random = mulberry32(1)
+  private sun = new THREE.DirectionalLight()
+  private sunTarget = new THREE.Object3D()
+  private resizeObserver?: ResizeObserver
+  private pmremTarget?: THREE.WebGLRenderTarget
+  private nextCourseZ = -30
+  private nextDecorZ = 15
+  private nextLandmarkZ = -125
+  private courseRow = 0
+  private decorRow = 0
+  private landmarkRow = 0
+  private score = 0
+  private bonusScore = 0
+  private combo = 1
+  private gates = 0
+  private timeLeft = CHALLENGE_TIME
+  private message = ''
+  private messageTime = 0
+  private reason = ''
+  private newBest = false
+  private bestDistance = 0
+  private hudTimer = 0
   private elapsed = 0
-  private view: WorldView = 'menu'
-  private cameraMode: CameraMode = 'free'
-  private paused = false
+  private shake = 0
   private reducedMotion = false
   private snowEnabled = true
-  private freeTarget = new THREE.Vector3(0, 3, -30)
-  private freeYaw = 0
-  private freePitch = 0.24
-  private freeDistance = 16
+  private quality: Quality = 'auto'
   private lookTarget = new THREE.Vector3()
-  private desiredPosition = new THREE.Vector3()
-  private resizeObserver?: ResizeObserver
-  private wheelHandler?: (event: WheelEvent) => void
+  private desiredCamera = new THREE.Vector3()
+  private sunDirection = new THREE.Vector3()
+  private lastPlayerZ = 0
+  private fps = 60
+  private frameCount = 0
+  private fpsTime = 0
+  private adaptTimer = 0
 
   constructor(
     private renderer: THREE.WebGLRenderer,
     private canvas: HTMLCanvasElement,
     config: SceneConfig,
+    private assets: AssetLibrary,
+    callbacks: WorldCallbacks = {},
   ) {
     this.config = config
-    this.camera = new THREE.PerspectiveCamera(config.camera.fov, 1, 0.1, 1100)
-    this.camera.position.set(18, 15, 32)
+    this.callbacks = callbacks
+    this.camera = new THREE.PerspectiveCamera(config.camera.fov, 1, 0.12, 1300)
     this.input = new Input(canvas)
-    this.scene.add(this.environment, this.assetRoot)
-    this.buildEnvironment()
+    this.rider = new Rider(assets, this.heightAt)
+    this.terrain = new TerrainSystem(this.heightAt, config)
+    this.guides = new RouteGuides(this.heightAt, this.pathCenter, config)
+    this.pipeline = new RenderPipeline(renderer, this.scene, this.camera, canvas)
+    this.scene.add(this.skyRoot, this.lightRoot, this.terrain.group, this.guides.group, this.decorRoot, this.courseRoot, this.rider.root, this.particles.snow, this.particles.spray)
+    this.lightRoot.add(this.sun, this.sunTarget)
+    this.sun.target = this.sunTarget
+    this.bestDistance = this.readBest()
+    this.buildScene()
+    this.resetMenu()
     this.observeResize()
-    this.wheelHandler = (event: WheelEvent) => {
-      if (this.view !== 'preview' || this.cameraMode !== 'free') return
-      event.preventDefault()
-      this.freeDistance = clamp(this.freeDistance + event.deltaY * 0.015, 7, 34)
-    }
-    canvas.addEventListener('wheel', this.wheelHandler, { passive: false })
   }
 
   private observeResize() {
@@ -73,793 +148,649 @@ export class LumiWorld {
       const height = this.canvas.clientHeight || window.innerHeight
       this.camera.aspect = width / Math.max(1, height)
       this.camera.updateProjectionMatrix()
-      this.renderer.setSize(width, height, false)
+      this.pipeline.resize()
     }
     resize()
     this.resizeObserver = new ResizeObserver(resize)
     this.resizeObserver.observe(this.canvas)
   }
 
-  setScene(config: SceneConfig) {
-    this.config = config
-    this.camera.fov = config.camera.fov
-    this.camera.updateProjectionMatrix()
-    this.buildEnvironment()
-    this.resetFreeCamera()
-  }
-
-  setView(view: WorldView) {
-    this.view = view
-    this.paused = false
-    if (view === 'preview') this.resetFreeCamera()
-  }
-
-  setCameraMode(mode: CameraMode) {
-    this.cameraMode = mode
-    if (mode === 'free') this.resetFreeCamera()
-  }
-
-  setPaused(paused: boolean) { this.paused = paused }
-  setReducedMotion(reduced: boolean) { this.reducedMotion = reduced }
-  setSnowEnabled(enabled: boolean) {
-    this.snowEnabled = enabled
-    if (this.snow) this.snow.visible = enabled
-  }
-
-  setQuality(quality: Quality) {
-    const mobile = window.innerWidth < 900
-    const ratio = quality === 'low' ? 1 : quality === 'high' ? Math.min(devicePixelRatio, 2) : Math.min(devicePixelRatio, mobile ? 1.35 : 1.75)
-    this.renderer.setPixelRatio(ratio)
-    this.snowCount = quality === 'low' ? 140 : quality === 'high' ? 620 : mobile ? 260 : 480
-    if (this.snow) {
-      this.snow.geometry.setDrawRange(0, this.snowEnabled ? this.snowCount : 0)
-      this.snow.visible = this.snowEnabled
-    }
-  }
-
-  private resetFreeCamera() {
-    const z = -28
-    const x = this.pathCenter(z)
-    this.freeTarget.set(x, this.heightAt(x, z) + 3.2, z)
-    this.freeYaw = 0
-    this.freePitch = 0.18
-    this.freeDistance = this.config.camera.distance + 7
-    this.camera.position.set(x, this.freeTarget.y + 6, z + this.freeDistance)
-    this.camera.lookAt(this.freeTarget)
-  }
-
-  private pathCenter(z: number) {
+  private pathCenter = (z: number) => {
     const phase = this.config.index.charCodeAt(1) * 0.07
-    return Math.sin(z * 0.018 + phase) * this.config.terrain.pathBend + Math.sin(z * 0.041 - phase) * this.config.terrain.pathBend * 0.22
+    return Math.sin(z * 0.014 + phase) * this.config.terrain.pathBend + Math.sin(z * 0.037 - phase) * this.config.terrain.pathBend * 0.22
   }
 
-  private heightAt(x: number, z: number) {
+  private heightAt = (x: number, z: number) => {
     const t = this.config.terrain
     const center = this.pathCenter(z)
     const lateral = Math.abs(x - center)
-    const valley = Math.pow(Math.max(0, lateral - t.pathWidth) / 78, 2) * 22
-    const rolling = Math.sin(z * 0.035) * t.rolling + Math.sin(z * 0.071 + x * 0.026) * t.rolling * 0.32
-    const waves = Math.sin(x * 0.075 + z * 0.018) * t.waves + Math.cos(x * 0.036 - z * 0.044) * t.waves * 0.5
-    const pathCalm = THREE.MathUtils.smoothstep(lateral, t.pathWidth * 0.4, t.pathWidth * 1.6)
-    return z * t.slope + rolling * (0.28 + pathCalm * 0.72) + waves * pathCalm + valley
+    const valley = Math.pow(Math.max(0, lateral - t.pathWidth) / 72, 2) * 20
+    const rolling = Math.sin(z * 0.026) * t.rolling + Math.sin(z * 0.059 + x * 0.022) * t.rolling * 0.3
+    const waves = Math.sin(x * 0.064 + z * 0.016) * t.waves + Math.cos(x * 0.032 - z * 0.039) * t.waves * 0.48
+    const calm = THREE.MathUtils.smoothstep(lateral, t.pathWidth * 0.35, t.pathWidth * 1.6)
+    return z * t.slope + rolling * (0.24 + calm * 0.76) + waves * calm + valley
   }
 
-  private buildEnvironment() {
-    this.disposeGroup(this.environment)
-    this.environment.clear()
+  private buildScene() {
     this.scene.fog = new THREE.Fog(this.config.colors.fog, this.config.fog.near, this.config.fog.far)
-    this.renderer.toneMappingExposure = this.config.kind === 'village' || this.config.kind === 'city' ? 1.08 : 1.0
+    this.pipeline.setScene(this.config)
     this.buildSky()
     this.buildLights()
-    this.buildTerrain()
-    this.buildMountains()
-    this.buildRouteLine()
-    this.buildSceneAtmosphere()
-    this.buildSnow()
+    this.terrain.build(this.config, this.rider.z)
+    this.guides.setScene(this.config)
+    this.guides.update(this.rider.z)
+    this.particles.reset(this.rider.x, this.rider.groundY + 4, this.rider.z)
   }
 
   private buildSky() {
-    const c = this.config.colors
-    const elevation = this.config.light.elevation
-    const azimuth = this.config.light.azimuth
-    const sunDirection = new THREE.Vector3(Math.sin(azimuth), elevation, -Math.cos(azimuth)).normalize()
-    const material = new THREE.ShaderMaterial({
-      side: THREE.BackSide,
-      depthWrite: false,
-      uniforms: {
-        topColor: { value: new THREE.Color(c.skyTop) },
-        horizonColor: { value: new THREE.Color(c.skyHorizon) },
-        bottomColor: { value: new THREE.Color(c.skyBottom) },
-        sunColor: { value: new THREE.Color(c.sun) },
-        sunDirection: { value: sunDirection },
-        sunStrength: { value: this.config.kind === 'city' ? 0 : this.config.kind === 'village' ? 0.15 : 1 },
-      },
-      vertexShader: `varying vec3 vDirection; void main(){ vDirection = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
-      fragmentShader: `
-        varying vec3 vDirection;
-        uniform vec3 topColor; uniform vec3 horizonColor; uniform vec3 bottomColor;
-        uniform vec3 sunColor; uniform vec3 sunDirection; uniform float sunStrength;
-        void main(){
-          vec3 d = normalize(vDirection);
-          float h = d.y;
-          float upper = smoothstep(-0.03, 0.72, h);
-          vec3 col = mix(horizonColor, topColor, upper);
-          col = mix(bottomColor, col, smoothstep(-0.35, 0.02, h));
-          float sunDot = max(dot(d, normalize(sunDirection)), 0.0);
-          float halo = pow(sunDot, 30.0) * 0.28;
-          float disc = smoothstep(0.9992, 0.99972, sunDot);
-          col += sunColor * (halo + disc * 1.25) * sunStrength;
-          float band = exp(-abs(h) * 11.0) * 0.07;
-          col += horizonColor * band;
-          gl_FragColor = vec4(col, 1.0);
-        }`,
-    })
-    this.sky = new THREE.Mesh(new THREE.SphereGeometry(850, 32, 18), material)
-    this.environment.add(this.sky)
-    if (this.config.kind === 'village' || this.config.kind === 'city') this.buildStars()
+    this.pmremTarget?.dispose()
+    for (const child of [...this.skyRoot.children]) {
+      this.skyRoot.remove(child)
+      if (child instanceof THREE.Mesh || child instanceof THREE.Points) {
+        child.geometry.dispose()
+        const materials = Array.isArray(child.material) ? child.material : [child.material]
+        materials.forEach((material) => material.dispose())
+      }
+    }
+    const elevation = Math.asin(clamp(this.config.light.elevation, 0.04, 0.95))
+    const theta = this.config.light.azimuth
+    const sunPosition = new THREE.Vector3().setFromSphericalCoords(1, Math.PI / 2 - elevation, theta)
+    const night = this.config.kind === 'city' || this.config.kind === 'village'
+    let skyObject: THREE.Mesh
+    if (night) {
+      const material = new THREE.ShaderMaterial({
+        side: THREE.BackSide, depthWrite: false,
+        uniforms: {
+          topColor: { value: new THREE.Color(this.config.colors.skyTop) },
+          horizonColor: { value: new THREE.Color(this.config.colors.skyHorizon) },
+          glowColor: { value: new THREE.Color(this.config.colors.secondary) },
+        },
+        vertexShader: 'varying vec3 vDir; void main(){vDir=normalize(position);gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}',
+        fragmentShader: `varying vec3 vDir; uniform vec3 topColor; uniform vec3 horizonColor; uniform vec3 glowColor;
+          void main(){float h=normalize(vDir).y;vec3 c=mix(horizonColor,topColor,smoothstep(-0.08,0.72,h));
+          float band=exp(-abs(h)*8.0);c+=glowColor*band*0.08;gl_FragColor=vec4(c,1.0);}`,
+      })
+      skyObject = new THREE.Mesh(new THREE.SphereGeometry(900, 40, 24), material)
+      this.buildStars()
+    } else {
+      const sky = new Sky()
+      sky.scale.setScalar(1000)
+      sky.material.uniforms.turbidity.value = this.config.kind === 'forest' ? 9 : 5.5
+      sky.material.uniforms.rayleigh.value = this.config.kind === 'glacier' ? 1.9 : 1.25
+      sky.material.uniforms.mieCoefficient.value = 0.004
+      sky.material.uniforms.mieDirectionalG.value = 0.82
+      sky.material.uniforms.sunPosition.value.copy(sunPosition)
+      skyObject = sky
+    }
+    skyObject.name = 'physical-atmosphere'
+    const environmentScene = new THREE.Scene()
+    environmentScene.add(skyObject)
+    const generator = new THREE.PMREMGenerator(this.renderer)
+    this.pmremTarget = generator.fromScene(environmentScene, 0.035, 0.1, 1200)
+    this.scene.environment = this.pmremTarget.texture
+    this.scene.environmentIntensity = night ? 0.9 : 0.5
+    generator.dispose()
+    this.skyRoot.add(skyObject)
   }
 
   private buildStars() {
     const random = mulberry32(700 + Number(this.config.index))
-    const positions = new Float32Array(330 * 3)
-    for (let i = 0; i < 330; i++) {
-      const angle = random() * TAU
-      const elevation = 0.12 + random() * 1.15
-      const radius = 700
+    const positions = new Float32Array(420 * 3)
+    for (let i = 0; i < 420; i++) {
+      const angle = random() * Math.PI * 2
+      const elevation = 0.12 + random() * 1.18
+      const radius = 820
       positions[i * 3] = Math.cos(angle) * Math.cos(elevation) * radius
       positions[i * 3 + 1] = Math.sin(elevation) * radius
       positions[i * 3 + 2] = Math.sin(angle) * Math.cos(elevation) * radius
     }
     const geometry = new THREE.BufferGeometry()
     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-    const material = new THREE.PointsMaterial({ color: this.config.kind === 'city' ? '#b8d8ff' : '#ffe6ca', size: 0.8, transparent: true, opacity: 0.65, depthWrite: false })
-    this.environment.add(new THREE.Points(geometry, material))
+    const stars = new THREE.Points(geometry, new THREE.PointsMaterial({ color: this.config.kind === 'city' ? '#b7d8ff' : '#ffe8cc', size: 0.85, transparent: true, opacity: 0.72, depthWrite: false }))
+    stars.name = 'star-field'
+    this.skyRoot.add(stars)
   }
 
   private buildLights() {
-    const c = this.config.colors
-    const hemi = new THREE.HemisphereLight(c.skyHorizon, c.snowShadow, this.config.light.ambientIntensity)
-    const sun = new THREE.DirectionalLight(c.sun, this.config.light.sunIntensity)
+    for (const child of [...this.lightRoot.children]) {
+      if (child === this.sun || child === this.sunTarget) continue
+      this.lightRoot.remove(child)
+    }
+    const night = this.config.kind === 'city' || this.config.kind === 'village'
+    const hemi = new THREE.HemisphereLight(night ? '#a7b9e6' : this.config.colors.skyHorizon, night ? '#51496f' : this.config.colors.snowShadow, this.config.light.ambientIntensity * (night ? 1.5 : 0.5))
+    this.lightRoot.add(hemi)
+    if (night) this.lightRoot.add(new THREE.AmbientLight(this.config.kind === 'city' ? '#6f78b8' : '#b99aaf', 0.38))
+    this.sun.color.set(this.config.kind === 'city' ? '#bad5ff' : this.config.kind === 'village' ? '#ffd0a1' : this.config.colors.sun)
+    this.sun.intensity = this.config.light.sunIntensity * (night ? 1.55 : 1.08)
+    this.sun.castShadow = true
+    this.sun.shadow.camera.left = -34
+    this.sun.shadow.camera.right = 34
+    this.sun.shadow.camera.top = 30
+    this.sun.shadow.camera.bottom = -24
+    this.sun.shadow.camera.near = 1
+    this.sun.shadow.camera.far = 190
+    this.sun.shadow.camera.updateProjectionMatrix()
+    this.sun.shadow.bias = -0.00018
+    this.sun.shadow.normalBias = 0.035
+    this.sun.shadow.radius = 2.2
+    this.setShadowSize(this.quality === 'low' ? 512 : this.quality === 'high' ? 2048 : 1024)
+  }
+
+  private setShadowSize(size: number) {
+    if (this.sun.shadow.mapSize.x === size) return
+    this.sun.shadow.mapSize.set(size, size)
+    this.sun.shadow.map?.dispose()
+    this.sun.shadow.map = null
+  }
+
+  private updateSun() {
     const a = this.config.light.azimuth
-    sun.position.set(Math.sin(a) * 90, this.config.light.elevation * 130 + 20, -Math.cos(a) * 90)
-    this.environment.add(hemi, sun)
+    const direction = this.sunDirection.set(Math.sin(a), Math.max(0.12, this.config.light.elevation), -Math.cos(a)).normalize()
+    const x = Math.round(this.rider.x / 2) * 2
+    const z = Math.round(this.rider.z / 2) * 2
+    this.sun.position.set(x + direction.x * 105, this.rider.groundY + direction.y * 105, z + direction.z * 105)
+    this.sunTarget.position.set(x, this.rider.groundY, z - 15)
+    this.sunTarget.updateMatrixWorld()
   }
 
-  private createSnowTexture() {
-    const canvas = document.createElement('canvas')
-    canvas.width = canvas.height = 128
-    const context = canvas.getContext('2d')!
-    const image = context.createImageData(128, 128)
-    const random = mulberry32(5150)
-    for (let y = 0; y < 128; y++) {
-      for (let x = 0; x < 128; x++) {
-        const p = (y * 128 + x) * 4
-        const ripple = Math.sin(y * 0.31 + Math.sin(x * 0.08) * 2) * 2.5
-        const value = Math.floor(232 + random() * 22 + ripple)
-        image.data[p] = value
-        image.data[p + 1] = Math.min(255, value + 2)
-        image.data[p + 2] = Math.min(255, value + 4)
-        image.data[p + 3] = 255
+  setScene(config: SceneConfig) {
+    this.config = config
+    this.camera.fov = config.camera.fov
+    this.camera.updateProjectionMatrix()
+    this.bestDistance = this.readBest()
+    this.clearCourse()
+    this.buildScene()
+    this.resetMenu()
+  }
+
+  private resetMenu() {
+    this.state = 'menu'
+    this.rider.reset(this.pathCenter(0) + 3.2, -4)
+    this.rider.speed = 0
+    this.rider.root.rotation.y = -0.22
+    this.camera.position.set(this.rider.x + 10, this.rider.groundY + 5.7, 13)
+    this.lookTarget.set(this.rider.x - 2.8, this.rider.groundY + 1.0, -10)
+    this.camera.lookAt(this.lookTarget)
+    this.clearCourse()
+    this.seedGeneration()
+    while (this.nextDecorZ > -290) this.generateDecor()
+    while (this.nextLandmarkZ > -290) this.generateLandmark()
+    this.emitState()
+    this.emitHud(true)
+  }
+
+  start(mode: GameMode) {
+    this.mode = mode
+    this.state = 'playing'
+    this.score = 0
+    this.bonusScore = 0
+    this.combo = 1
+    this.gates = 0
+    this.timeLeft = CHALLENGE_TIME
+    this.reason = ''
+    this.message = mode === 'challenge' ? '穿过蓝门可延长 1.5 秒' : '循光而下，滑得更远'
+    this.messageTime = 4
+    this.newBest = false
+    this.bestDistance = this.readBest()
+    this.clearCourse()
+    this.rider.reset(this.pathCenter(0), 0)
+    this.lastPlayerZ = 0
+    this.terrain.build(this.config, 0)
+    this.terrain.resetTrail()
+    this.seedGeneration()
+    while (this.nextCourseZ > -310) this.generateCourse()
+    while (this.nextDecorZ > -310) this.generateDecor()
+    while (this.nextLandmarkZ > -310) this.generateLandmark()
+    this.input.clearActions()
+    this.updateCamera(1 / 60, true)
+    this.emitState()
+    this.emitHud(true)
+  }
+
+  returnToMenu() { this.resetMenu() }
+
+  setPaused(paused: boolean) {
+    if (paused && this.state === 'playing') this.state = 'paused'
+    else if (!paused && this.state === 'paused') this.state = 'playing'
+    else return
+    this.input.clearActions()
+    this.emitState()
+  }
+
+  private seedGeneration() {
+    this.random = mulberry32(8101 + Number(this.config.index) * 7919 + (this.mode === 'challenge' ? 17 : 0))
+    this.nextCourseZ = -30
+    this.nextDecorZ = 15
+    this.nextLandmarkZ = -125
+    this.courseRow = 0
+    this.decorRow = 0
+    this.landmarkRow = 0
+  }
+
+  private obtainModel(kind: AssetId) {
+    const pool = this.pools.get(kind) ?? []
+    this.pools.set(kind, pool)
+    const root = pool.pop() ?? this.assets.create(kind)
+    root.visible = true
+    root.scale.set(1, 1, 1)
+    root.rotation.set(0, 0, 0)
+    return root
+  }
+
+  private spawn(kind: AssetId, x: number, z: number, role: CourseEntity['role'], scale = 1, yaw = 0) {
+    const root = this.obtainModel(kind)
+    root.scale.setScalar(scale)
+    root.rotation.y = yaw
+    const size = this.assets.getSize(kind).multiplyScalar(scale)
+    let groundY = this.heightAt(x, z) - 0.03
+    if (role === 'decor' && (kind === 'chalet' || kind === 'tower')) {
+      // Seat large foundations into the lowest sampled corner instead of hovering on a slope.
+      const halfX = size.x * 0.32
+      const halfZ = size.z * 0.32
+      const cosine = Math.cos(yaw)
+      const sine = Math.sin(yaw)
+      groundY = Infinity
+      for (const sideX of [-1, 1]) {
+        for (const sideZ of [-1, 1]) {
+          const localX = sideX * halfX
+          const localZ = sideZ * halfZ
+          const sampleX = x + localX * cosine + localZ * sine
+          const sampleZ = z - localX * sine + localZ * cosine
+          groundY = Math.min(groundY, this.heightAt(sampleX, sampleZ))
+        }
+      }
+      groundY -= 0.14
+    }
+    root.position.set(x, groundY, z)
+    ;(role === 'decor' || (role === 'landmark' && kind !== 'gate') ? this.decorRoot : this.courseRoot).add(root)
+    let halfWidth = Math.max(0.25, size.x * 0.4)
+    let halfDepth = Math.max(0.25, size.z * 0.35)
+    if (kind === 'pine') { halfWidth = 0.55 * scale; halfDepth = 0.55 * scale }
+    if (kind === 'gate') { halfWidth = Math.max(2.8, size.x * 0.48); halfDepth = 0.7 }
+    this.entities.push({ kind, root, x, z, halfWidth, halfDepth, height: size.y, role, passed: false, triggered: false })
+  }
+
+  private generateCourse() {
+    const z = this.nextCourseZ
+    const center = this.pathCenter(z)
+    const width = this.config.terrain.pathWidth
+    const row = this.courseRow++
+    if (row === 0 || row % 5 === 0) {
+      this.spawn('gate', center, z, 'gate', 1.05)
+    } else if (row === 2 || row % 7 === 3) {
+      const lane = row === 2 ? 0 : (this.random() - 0.5) * width * 0.85
+      this.spawn('ramp', center + lane, z, 'ramp', 1.05)
+    } else {
+      const lanes = [-0.67, 0, 0.67]
+      const safe = Math.floor(this.random() * 3)
+      const blockCount = row > 7 && this.random() < 0.25 + this.config.difficulty * 0.07 ? 2 : 1
+      let placed = 0
+      for (let i = 0; i < 3 && placed < blockCount; i++) {
+        const laneIndex = (safe + 1 + i) % 3
+        const jitter = (this.random() - 0.5) * width * 0.15
+        const x = center + lanes[laneIndex] * width + jitter
+        let kind: AssetId = this.random() > 0.48 ? 'rocks' : 'pine'
+        if (this.config.kind === 'city') kind = this.random() > 0.35 ? 'hvac' : 'rocks'
+        else if (this.config.kind === 'village' && this.random() > 0.55) kind = 'log'
+        else if (this.config.kind === 'canyon') kind = this.random() > 0.25 ? 'rocks' : 'log'
+        const scale = kind === 'pine' ? 0.72 + this.random() * 0.25 : 0.82 + this.random() * 0.28
+        this.spawn(kind, x, z + (this.random() - 0.5) * 3, 'obstacle', scale, this.random() * Math.PI * 2)
+        placed++
       }
     }
-    context.putImageData(image, 0, 0)
-    const texture = new THREE.CanvasTexture(canvas)
-    texture.wrapS = texture.wrapT = THREE.RepeatWrapping
-    texture.colorSpace = THREE.SRGBColorSpace
-    texture.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy())
-    return texture
+    this.nextCourseZ -= 19 + this.random() * 7 - this.config.difficulty * 0.45
   }
 
-  private buildTerrain() {
-    const width = 230
-    const length = 390
-    const cols = 112
-    const rows = 176
-    const positions = new Float32Array((cols + 1) * (rows + 1) * 3)
-    const colors = new Float32Array(positions.length)
-    const uvs = new Float32Array((cols + 1) * (rows + 1) * 2)
-    const indices: number[] = []
-    const snow = new THREE.Color(this.config.colors.snow)
-    const shadow = new THREE.Color(this.config.colors.snowShadow)
-    const mountain = new THREE.Color(this.config.colors.mountain)
-    const accent = new THREE.Color(this.config.colors.accent)
-    const color = new THREE.Color()
-    let p = 0
-    let u = 0
-    for (let row = 0; row <= rows; row++) {
-      const z = 60 - row / rows * length
-      const center = this.pathCenter(z)
-      for (let col = 0; col <= cols; col++) {
-        const x = (col / cols - 0.5) * width
-        const y = this.heightAt(x, z)
-        positions[p] = x; positions[p + 1] = y; positions[p + 2] = z
-        const lateral = Math.abs(x - center)
-        const edge = THREE.MathUtils.smoothstep(lateral, this.config.terrain.pathWidth * 0.8, 70)
-        const shade = (Math.sin(x * 0.14 + z * 0.055) + 1) * 0.055
-        color.copy(snow).lerp(shadow, clamp(edge * 0.46 + shade, 0, 0.6))
-        if (this.config.kind === 'canyon') color.lerp(mountain, THREE.MathUtils.smoothstep(lateral, 28, 90) * 0.82)
-        if (this.config.kind === 'city') color.lerp(mountain, THREE.MathUtils.smoothstep(lateral, 18, 62) * 0.88)
-        if (this.config.kind === 'glacier') color.lerp(accent, Math.max(0, 1 - lateral / 30) * 0.08)
-        colors[p] = color.r; colors[p + 1] = color.g; colors[p + 2] = color.b
-        p += 3
-        uvs[u] = col / cols * 18; uvs[u + 1] = row / rows * 28
-        u += 2
+  private generateDecor() {
+    const z = this.nextDecorZ
+    const center = this.pathCenter(z)
+    const width = this.config.terrain.pathWidth
+    const row = this.decorRow++
+    const sides = this.config.kind === 'forest' ? [-1, 1] : [row % 2 ? -1 : 1]
+    for (const side of sides) {
+      const distance = width + 9 + this.random() * 20
+      const x = center + side * distance
+      let kind: AssetId = 'pine'
+      let scale = 0.68 + this.random() * 0.65
+      if (this.config.kind === 'village') { kind = 'chalet'; scale = 0.78 + this.random() * 0.25 }
+      if (this.config.kind === 'city') { kind = 'tower'; scale = 0.65 + this.random() * 0.75 }
+      if (this.config.kind === 'canyon' && this.random() > 0.4) { kind = 'rocks'; scale = 1.5 + this.random() * 1.5 }
+      if (this.config.kind === 'glacier' && this.random() > 0.55) { kind = 'rocks'; scale = 0.9 + this.random() * 0.7 }
+      this.spawn(kind, x, z + (this.random() - 0.5) * 9, 'decor', scale, this.random() * Math.PI * 2)
+    }
+    this.nextDecorZ -= this.config.kind === 'forest' ? 19 : 27 + this.random() * 7
+  }
+
+  private generateLandmark() {
+    const z = this.nextLandmarkZ
+    const center = this.pathCenter(z)
+    const row = this.landmarkRow++
+    if (this.config.kind === 'glacier') this.spawn('ice-arch', center, z, 'landmark', 1.2)
+    else if (this.config.kind === 'canyon') this.spawn('rock-arch', center, z, 'landmark', 1.35)
+    else if (this.config.kind === 'village') {
+      this.spawn('bridge', center, z, 'landmark', 1.1)
+      this.spawn('chalet', center + this.config.terrain.pathWidth + 15, z - 12, 'decor', 1.05, -0.25)
+    } else if (this.config.kind === 'city') {
+      this.spawn('tower', center - 32, z, 'decor', 1.1 + row * 0.08, 0.15)
+      this.spawn('tower', center + 36, z - 20, 'decor', 0.9 + row * 0.06, -0.18)
+    }
+    this.nextLandmarkZ -= 155
+  }
+
+  private clearCourse() {
+    for (const entity of this.entities) {
+      entity.root.removeFromParent()
+      entity.root.visible = false
+      const pool = this.pools.get(entity.kind) ?? []
+      pool.push(entity.root)
+      this.pools.set(entity.kind, pool)
+    }
+    this.entities.length = 0
+  }
+
+  private recycleCourse() {
+    for (let i = this.entities.length - 1; i >= 0; i--) {
+      const entity = this.entities[i]
+      if (entity.z < this.rider.z + 32) continue
+      entity.root.removeFromParent()
+      entity.root.visible = false
+      this.pools.get(entity.kind)!.push(entity.root)
+      this.entities.splice(i, 1)
+    }
+  }
+
+  private updateCourse(dt: number) {
+    while (this.nextCourseZ > this.rider.z - 320) this.generateCourse()
+    while (this.nextDecorZ > this.rider.z - 320) this.generateDecor()
+    while (this.nextLandmarkZ > this.rider.z - 320) this.generateLandmark()
+    this.recycleCourse()
+    const events = this.rider.update(dt, this.input, this.config.terrain.slope, this.pathCenter(this.rider.z), this.config.terrain.pathWidth, this.config.difficulty)
+    if (events.jumped) this.callbacks.onSound?.('jump')
+    if (events.landed) {
+      this.callbacks.onSound?.('land')
+      this.shake = this.reducedMotion ? 0 : Math.min(0.22, events.airtime * 0.1)
+      this.particles.emit(this.rider.x, this.rider.groundY, this.rider.z, this.rider.steer, 1.3)
+      if (events.airtime > 0.32) {
+        const points = Math.round(events.airtime * 190) * this.combo
+        this.bonusScore += points
+        this.setMessage(`腾空 ${events.airtime.toFixed(1)} s  +${points}`)
       }
     }
-    for (let row = 0; row < rows; row++) {
-      for (let col = 0; col < cols; col++) {
-        const a = row * (cols + 1) + col
-        const b = a + 1
-        const c = a + cols + 1
-        const d = c + 1
-        indices.push(a, b, c, b, d, c)
+    if ((events.carving || events.deepPowder) && this.rider.air === 0) {
+      this.particles.emit(this.rider.x, this.rider.groundY, this.rider.z, this.rider.steer, events.deepPowder ? 0.8 : 0.35 + Math.abs(this.rider.steer) * 0.5)
+    }
+    this.terrain.addTrail(this.rider.x, this.rider.groundY, this.rider.z, this.rider.air === 0)
+    this.checkInteractions(this.lastPlayerZ)
+    this.lastPlayerZ = this.rider.z
+    this.score = Math.floor(this.rider.distance * 10 + this.bonusScore)
+    if (this.mode === 'challenge') {
+      this.timeLeft = Math.max(0, this.timeLeft - dt)
+      if (this.timeLeft <= 0) this.finish('gameover', '时间到，再试一次更流畅的路线')
+      else if (this.rider.distance >= CHALLENGE_DISTANCE) this.finish('victory', '抵达终点，雪境为你亮起')
+    }
+    if (this.messageTime > 0) {
+      this.messageTime -= dt
+      if (this.messageTime <= 0) this.message = ''
+    }
+  }
+
+  private checkInteractions(previousZ: number) {
+    for (const entity of this.entities) {
+      if (entity.role === 'decor') continue
+      const dz = this.rider.z - entity.z
+      const dx = Math.abs(this.rider.x - entity.x)
+      if (entity.role === 'landmark') {
+        if (entity.kind === 'bridge' || entity.kind === 'ice-arch' || entity.kind === 'rock-arch') continue
+      }
+      if (entity.role === 'gate') {
+        if (!entity.passed && previousZ >= entity.z && this.rider.z < entity.z) {
+          entity.passed = true
+          if (dx < entity.halfWidth) {
+            this.gates++
+            this.combo = Math.min(5, this.combo + 1)
+            this.bonusScore += 250 * this.combo
+            if (this.mode === 'challenge') this.timeLeft = Math.min(90, this.timeLeft + 1.5)
+            this.setMessage(`完美穿门  ×${this.combo}  +${250 * this.combo}`)
+            this.callbacks.onSound?.('gate')
+          } else this.combo = 1
+        }
+        continue
+      }
+      if (entity.role === 'ramp') {
+        if (!entity.triggered && Math.abs(dz) < entity.halfDepth + 0.8 && dx < entity.halfWidth) {
+          entity.triggered = this.rider.launch(1.15)
+          if (entity.triggered) {
+            this.setMessage('雪坡起跳')
+            this.callbacks.onSound?.('jump')
+          }
+        }
+        continue
+      }
+      if (entity.role !== 'obstacle') continue
+      if (!entity.passed && Math.abs(dz) < entity.halfDepth + 0.72 && dx < entity.halfWidth + 0.42 && this.rider.air < entity.height + 0.12) {
+        entity.passed = true
+        this.callbacks.onSound?.('crash')
+        this.shake = this.reducedMotion ? 0 : 0.48
+        this.rider.crash()
+        this.finish('gameover', entity.kind === 'pine' ? '撞上了云杉，试试提前换刃' : '撞上了障碍，跳跃或换线可以避开')
+        return
+      }
+      if (!entity.passed && previousZ >= entity.z && this.rider.z < entity.z) {
+        entity.passed = true
+        if (dx < entity.halfWidth + 1.5 && dx >= entity.halfWidth + 0.42) {
+          const points = 75 * this.combo
+          this.bonusScore += points
+          this.setMessage(`近失误  +${points}`)
+          this.callbacks.onSound?.('near')
+        }
       }
     }
-    const geometry = new THREE.BufferGeometry()
-    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3))
-    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
-    geometry.setIndex(indices)
-    geometry.computeVertexNormals()
-    const snowTexture = this.createSnowTexture()
-    const material = new THREE.MeshStandardMaterial({ vertexColors: true, map: snowTexture, bumpMap: snowTexture, bumpScale: 0.055, roughness: this.config.kind === 'glacier' ? 0.62 : 0.88, metalness: 0.02 })
-    const terrain = new THREE.Mesh(geometry, material)
-    terrain.name = 'procedural-terrain'
-    this.environment.add(terrain)
   }
 
-  private mountainGeometry(radius: number, height: number, seed: number) {
-    const random = mulberry32(seed)
-    const segments = 32
-    const rings = 11
-    const positions: number[] = []
-    const colors: number[] = []
-    const indices: number[] = []
-    const rock = new THREE.Color(this.config.colors.mountain)
-    const snow = new THREE.Color(this.config.colors.snow)
-    const color = new THREE.Color()
-    const angular = Array.from({ length: segments }, () => 0.78 + random() * 0.42)
-    for (let ring = 0; ring <= rings; ring++) {
-      const t = ring / rings
-      for (let s = 0; s < segments; s++) {
-        const angle = s / segments * TAU
-        const ridge = angular[s]
-        const r = radius * (1 - t) * ridge * (1 + Math.sin(t * 12 + s) * 0.045)
-        const peakShift = t * t * radius * 0.16
-        const x = Math.cos(angle) * r + peakShift
-        const z = Math.sin(angle) * r
-        const y = height * Math.pow(t, 1.12) + Math.sin(angle * 3 + seed) * radius * 0.035 * (1 - t)
-        positions.push(x, y, z)
-        const snowLine = 0.48 + Math.sin(angle * 2 + seed) * 0.1
-        color.copy(rock).lerp(snow, THREE.MathUtils.smoothstep(t, snowLine, Math.min(0.94, snowLine + 0.24)))
-        colors.push(color.r, color.g, color.b)
-      }
-    }
-    for (let ring = 0; ring < rings; ring++) {
-      for (let s = 0; s < segments; s++) {
-        const next = (s + 1) % segments
-        const a = ring * segments + s
-        const b = ring * segments + next
-        const c = (ring + 1) * segments + s
-        const d = (ring + 1) * segments + next
-        indices.push(a, c, b, b, c, d)
-      }
-    }
-    const geometry = new THREE.BufferGeometry()
-    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
-    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
-    geometry.setIndex(indices)
-    geometry.computeVertexNormals()
-    return geometry
+  private setMessage(message: string) {
+    this.message = message
+    this.messageTime = 2.2
   }
 
-  private buildMountains() {
-    const random = mulberry32(1204 + Number(this.config.index) * 31)
-    const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, flatShading: false })
-    for (let i = 0; i < 9; i++) {
-      const radius = 48 + random() * 62
-      const height = 62 + random() * 105
-      const mountain = new THREE.Mesh(this.mountainGeometry(radius, height, 80 + i * 13 + Number(this.config.index)), material)
-      mountain.position.set((i - 4) * 66 + (random() - 0.5) * 38, -38 - random() * 22, -245 - random() * 170)
-      mountain.rotation.y = random() * TAU
-      this.environment.add(mountain)
-    }
-  }
-
-  private buildRouteLine() {
-    for (const offset of [-0.55, 0.55]) {
-      const points: number[] = []
-      for (let i = 0; i <= 180; i++) {
-        const z = 45 - i * 1.75
-        const x = this.pathCenter(z) + offset
-        points.push(x, this.heightAt(x, z) + 0.085, z)
-      }
-      const geometry = new THREE.BufferGeometry()
-      geometry.setAttribute('position', new THREE.Float32BufferAttribute(points, 3))
-      const material = new THREE.LineBasicMaterial({
-        color: this.config.kind === 'city' ? this.config.colors.accent : this.config.colors.snowShadow,
-        transparent: true,
-        opacity: this.config.kind === 'city' ? 0.86 : 0.3,
-        depthWrite: false,
-        toneMapped: this.config.kind !== 'city',
-      })
-      this.environment.add(new THREE.Line(geometry, material))
-    }
-    const random = mulberry32(9090 + Number(this.config.index))
-    const glints: number[] = []
-    for (let i = 0; i < 360; i++) {
-      const z = 40 - random() * 280
-      const x = this.pathCenter(z) + (random() - 0.5) * (this.config.terrain.pathWidth * 2 + 24)
-      glints.push(x, this.heightAt(x, z) + 0.06, z)
-    }
-    const geometry = new THREE.BufferGeometry()
-    geometry.setAttribute('position', new THREE.Float32BufferAttribute(glints, 3))
-    const material = new THREE.PointsMaterial({ color: '#ffffff', size: 0.065, transparent: true, opacity: 0.48, depthWrite: false })
-    this.environment.add(new THREE.Points(geometry, material))
-  }
-
-  private buildSceneAtmosphere() {
-    switch (this.config.kind) {
-      case 'forest': this.buildDistantForest(); break
-      case 'glacier': this.buildIceRiver(); this.buildIceShards(); this.buildIceArch(); break
-      case 'village': this.buildLanternTrail(); this.buildVillageSilhouettes(); break
-      case 'canyon': this.buildCanyonRocks(); this.buildWindLines(); break
-      case 'city': this.buildCitySilhouette(); break
-      default: this.buildDistantForest(42, 2101); this.buildDawnVeils()
-    }
-  }
-
-  private buildDistantForest(count = 170, seed = 2202) {
-    const random = mulberry32(seed)
-    const trunks = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.2, 0.3, 2.4, 6),
-      new THREE.MeshStandardMaterial({ color: '#483f3a', roughness: 1 }),
-      count,
-    )
-    const green = new THREE.MeshStandardMaterial({ color: this.config.kind === 'forest' ? '#28534e' : '#47675f', roughness: 0.96 })
-    const snow = new THREE.MeshStandardMaterial({ color: this.config.colors.snow, roughness: 0.9 })
-    const tiers = [
-      new THREE.InstancedMesh(new THREE.ConeGeometry(2.4, 5.2, 8), green, count),
-      new THREE.InstancedMesh(new THREE.ConeGeometry(1.9, 4.6, 8), green, count),
-      new THREE.InstancedMesh(new THREE.ConeGeometry(1.35, 4, 8), green, count),
-    ]
-    const caps = [
-      new THREE.InstancedMesh(new THREE.ConeGeometry(1.02, 2.1, 8), snow, count),
-      new THREE.InstancedMesh(new THREE.ConeGeometry(0.82, 1.9, 8), snow, count),
-      new THREE.InstancedMesh(new THREE.ConeGeometry(0.61, 1.7, 8), snow, count),
-    ]
-    const matrix = new THREE.Matrix4()
-    const position = new THREE.Vector3()
-    const quaternion = new THREE.Quaternion()
-    const scale = new THREE.Vector3()
-    for (let i = 0; i < count; i++) {
-      const z = 45 - random() * 285
-      const side = random() > 0.5 ? 1 : -1
-      const x = this.pathCenter(z) + side * (this.config.terrain.pathWidth + 10 + random() * 60)
-      const size = 0.62 + random() * 1.15
-      const ground = this.heightAt(x, z)
-      quaternion.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, random() * TAU)
-      scale.set(size, size, size)
-      position.set(x, ground + 1.15 * size, z)
-      matrix.compose(position, quaternion, scale)
-      trunks.setMatrixAt(i, matrix)
-      const heights = [3.6, 6.15, 8.45]
-      heights.forEach((height, tier) => {
-        position.set(x, ground + height * size, z)
-        matrix.compose(position, quaternion, scale)
-        tiers[tier].setMatrixAt(i, matrix)
-        position.set(x, ground + (height + [1.55, 1.35, 1.15][tier]) * size, z)
-        matrix.compose(position, quaternion, scale)
-        caps[tier].setMatrixAt(i, matrix)
-      })
-    }
-    for (const mesh of [trunks, ...tiers, ...caps]) {
-      mesh.instanceMatrix.needsUpdate = true
-      this.environment.add(mesh)
-    }
-  }
-
-  private buildIceRiver() {
-    const positions: number[] = []
-    const indices: number[] = []
-    const segments = 150
-    for (let i = 0; i <= segments; i++) {
-      const z = 50 - i * 2.15
-      const center = this.pathCenter(z)
-      const half = this.config.terrain.pathWidth * (0.52 + Math.sin(i * 0.12) * 0.05)
-      for (const side of [-1, 1]) {
-        const x = center + side * half
-        positions.push(x, this.heightAt(x, z) + 0.09, z)
-      }
-      if (i < segments) {
-        const a = i * 2
-        indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2)
-      }
-    }
-    const geometry = new THREE.BufferGeometry()
-    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
-    geometry.setIndex(indices)
-    geometry.computeVertexNormals()
-    const material = new THREE.MeshPhysicalMaterial({ color: '#65c9df', roughness: 0.2, metalness: 0.12, transparent: true, opacity: 0.6, depthWrite: false, side: THREE.DoubleSide })
-    this.environment.add(new THREE.Mesh(geometry, material))
-  }
-
-  private buildIceShards() {
-    const random = mulberry32(3303)
-    const count = 46
-    const geometry = new THREE.OctahedronGeometry(2.2, 0)
-    const material = new THREE.MeshPhysicalMaterial({ color: '#55c6de', roughness: 0.18, metalness: 0.12, transparent: true, opacity: 0.78, flatShading: true })
-    const shards = new THREE.InstancedMesh(geometry, material, count)
-    const matrix = new THREE.Matrix4()
-    const pos = new THREE.Vector3()
-    const quat = new THREE.Quaternion()
-    const scale = new THREE.Vector3()
-    for (let i = 0; i < count; i++) {
-      const z = 20 - random() * 270
-      const side = i % 2 ? 1 : -1
-      const x = this.pathCenter(z) + side * (22 + random() * 55)
-      const size = 0.55 + random() * 1.8
-      pos.set(x, this.heightAt(x, z) + 7.2 * size, z)
-      quat.setFromEuler(new THREE.Euler((random() - 0.5) * 0.14, random() * TAU, (random() - 0.5) * 0.18))
-      scale.set(size, size * (2.8 + random() * 1.4), size)
-      matrix.compose(pos, quat, scale)
-      shards.setMatrixAt(i, matrix)
-    }
-    this.environment.add(shards)
-  }
-
-  private buildIceArch() {
-    for (const [z, radius] of [[-96, 12], [-214, 9.5]] as const) {
-      const x = this.pathCenter(z)
-      const geometry = new THREE.TorusGeometry(radius, 1.05, 8, 48, Math.PI)
-      const material = new THREE.MeshPhysicalMaterial({ color: '#78dce8', roughness: 0.2, metalness: 0.08, transparent: true, opacity: 0.76 })
-      const arch = new THREE.Mesh(geometry, material)
-      arch.position.set(x, this.heightAt(x, z) + 0.25, z)
-      arch.scale.y = 1.28
-      this.environment.add(arch)
-    }
-  }
-
-  private buildLanternTrail() {
-    const count = 52
-    const lights = new THREE.InstancedMesh(
-      new THREE.SphereGeometry(0.22, 10, 8),
-      new THREE.MeshBasicMaterial({ color: this.config.colors.accent, toneMapped: false }),
-      count,
-    )
-    const poles = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.055, 0.075, 2.15, 6),
-      new THREE.MeshStandardMaterial({ color: '#272637', roughness: 0.85 }),
-      count,
-    )
-    const matrix = new THREE.Matrix4()
-    for (let i = 0; i < count; i++) {
-      const pair = Math.floor(i / 2)
-      const z = 24 - pair * 10.5
-      const side = i % 2 ? 1 : -1
-      const x = this.pathCenter(z) + side * (this.config.terrain.pathWidth + 2.6)
-      const ground = this.heightAt(x, z)
-      matrix.makeTranslation(x, ground + 2.25, z)
-      lights.setMatrixAt(i, matrix)
-      matrix.makeTranslation(x, ground + 1.075, z)
-      poles.setMatrixAt(i, matrix)
-    }
-    this.environment.add(lights, poles)
-    for (const z of [-18, -88]) {
-      const light = new THREE.PointLight(this.config.colors.accent, 20, 40, 2)
-      const x = this.pathCenter(z)
-      light.position.set(x, this.heightAt(x, z) + 5, z)
-      this.environment.add(light)
-    }
-  }
-
-  private buildVillageSilhouettes() {
-    const random = mulberry32(4404)
-    const count = 20
-    const walls = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(1, 1, 1),
-      new THREE.MeshStandardMaterial({ color: '#403747', roughness: 0.92 }),
-      count,
-    )
-    const roofs = new THREE.InstancedMesh(
-      new THREE.ConeGeometry(1, 1, 4),
-      new THREE.MeshStandardMaterial({ color: this.config.colors.snow, roughness: 0.88 }),
-      count,
-    )
-    const matrix = new THREE.Matrix4()
-    const position = new THREE.Vector3()
-    const scale = new THREE.Vector3()
-    const roofRotation = new THREE.Quaternion().setFromAxisAngle(THREE.Object3D.DEFAULT_UP, Math.PI / 4)
-    const wallRotation = new THREE.Quaternion()
-    const windows: number[] = []
-    for (let i = 0; i < count; i++) {
-      const side = i % 2 ? 1 : -1
-      const z = 4 - Math.floor(i / 2) * 22 + random() * 5
-      const x = this.pathCenter(z) + side * (this.config.terrain.pathWidth + 12 + random() * 15)
-      const size = 0.75 + random() * 0.35
-      const ground = this.heightAt(x, z)
-      position.set(x, ground + 2.05 * size, z)
-      scale.set(5.8 * size, 4.1 * size, 5.2 * size)
-      matrix.compose(position, wallRotation, scale)
-      walls.setMatrixAt(i, matrix)
-      position.set(x, ground + 5.15 * size, z)
-      scale.set(4.5 * size, 2.7 * size, 4.15 * size)
-      matrix.compose(position, roofRotation, scale)
-      roofs.setMatrixAt(i, matrix)
-      for (const offset of [-1.25, 1.25]) {
-        windows.push(x - side * 2.96 * size, ground + 2.25 * size, z + offset * size)
-      }
-    }
-    this.environment.add(walls, roofs)
-    const geometry = new THREE.BufferGeometry()
-    geometry.setAttribute('position', new THREE.Float32BufferAttribute(windows, 3))
-    const material = new THREE.PointsMaterial({ color: this.config.colors.accent, size: 0.72, transparent: true, opacity: 0.95, depthWrite: false, toneMapped: false })
-    this.environment.add(new THREE.Points(geometry, material))
-  }
-
-  private buildCanyonRocks() {
-    const random = mulberry32(5505)
-    const count = 38
-    const rocks = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.52, 1, 1, 7, 4),
-      new THREE.MeshStandardMaterial({ color: '#874b51', roughness: 1, flatShading: true }),
-      count,
-    )
-    const caps = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.56, 0.6, 1, 7),
-      new THREE.MeshStandardMaterial({ color: this.config.colors.snow, roughness: 0.95 }),
-      count,
-    )
-    const matrix = new THREE.Matrix4()
-    const position = new THREE.Vector3()
-    const scale = new THREE.Vector3()
-    const rotation = new THREE.Quaternion()
-    for (let i = 0; i < count; i++) {
-      const z = 25 - random() * 280
-      const side = i % 2 ? 1 : -1
-      const x = this.pathCenter(z) + side * (25 + random() * 52)
-      const height = 8 + random() * 24
-      const width = 2.8 + random() * 4.2
-      const ground = this.heightAt(x, z)
-      rotation.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, random() * TAU)
-      position.set(x, ground + height / 2 - 0.5, z)
-      scale.set(width, height, width * (0.72 + random() * 0.25))
-      matrix.compose(position, rotation, scale)
-      rocks.setMatrixAt(i, matrix)
-      position.set(x, ground + height - 0.25, z)
-      scale.set(width * 0.56, 0.45, scale.z * 0.56)
-      matrix.compose(position, rotation, scale)
-      caps.setMatrixAt(i, matrix)
-    }
-    this.environment.add(rocks, caps)
-  }
-
-  private buildWindLines() {
-    const material = new THREE.LineBasicMaterial({ color: '#ffe2cf', transparent: true, opacity: 0.18, depthWrite: false })
-    for (let band = 0; band < 12; band++) {
-      const points: number[] = []
-      const z = 10 - band * 21
-      for (let i = 0; i < 22; i++) {
-        const x = -48 + i * 4.6
-        points.push(x, this.heightAt(x, z) + 5 + Math.sin(i * 0.4 + band) * 0.5, z + Math.sin(i * 0.25) * 4)
-      }
-      const geometry = new THREE.BufferGeometry()
-      geometry.setAttribute('position', new THREE.Float32BufferAttribute(points, 3))
-      this.environment.add(new THREE.Line(geometry, material))
-    }
-  }
-
-  private buildCitySilhouette() {
-    const random = mulberry32(6606)
-    const count = 78
-    const geometry = new THREE.BoxGeometry(1, 1, 1)
-    const material = new THREE.MeshStandardMaterial({ color: '#292343', roughness: 0.65, metalness: 0.28, emissive: '#19152f', emissiveIntensity: 1 })
-    const buildings = new THREE.InstancedMesh(geometry, material, count)
-    const strips = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(1, 1, 1),
-      new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false }),
-      Math.ceil(count / 3),
-    )
-    const matrix = new THREE.Matrix4()
-    const pos = new THREE.Vector3()
-    const quat = new THREE.Quaternion()
-    const scale = new THREE.Vector3()
-    const windows: number[] = []
-    const windowColors: number[] = []
-    const cyan = new THREE.Color(this.config.colors.accent)
-    const pink = new THREE.Color(this.config.colors.secondary)
-    let stripIndex = 0
-    for (let i = 0; i < count; i++) {
-      const z = 15 - random() * 310
-      const side = i % 2 ? 1 : -1
-      const x = this.pathCenter(z) + side * (34 + random() * 72)
-      const h = 10 + random() * 48
-      const w = 5 + random() * 10
-      const d = 5 + random() * 10
-      const base = this.heightAt(x, z)
-      pos.set(x, base + h / 2, z)
-      quat.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, (random() - 0.5) * 0.2)
-      scale.set(w, h, d)
-      matrix.compose(pos, quat, scale)
-      buildings.setMatrixAt(i, matrix)
-      if (i % 3 === 0) {
-        pos.set(x + w * 0.34, base + h * 0.52, z + d * 0.515)
-        scale.set(0.14, h * 0.82, 0.14)
-        matrix.compose(pos, quat, scale)
-        strips.setMatrixAt(stripIndex, matrix)
-        strips.setColorAt(stripIndex, i % 2 ? cyan : pink)
-        stripIndex++
-      }
-      for (let j = 0; j < 8; j++) {
-        windows.push(x + (random() - 0.5) * w * 0.8, base + 3 + random() * (h - 4), z + d * 0.515)
-        const c = random() > 0.72 ? pink : cyan
-        windowColors.push(c.r, c.g, c.b)
-      }
-      windows.push(x, base + h + 0.35, z)
-      windowColors.push(pink.r, pink.g, pink.b)
-    }
-    this.environment.add(buildings, strips)
-    const geometryWindows = new THREE.BufferGeometry()
-    geometryWindows.setAttribute('position', new THREE.Float32BufferAttribute(windows, 3))
-    geometryWindows.setAttribute('color', new THREE.Float32BufferAttribute(windowColors, 3))
-    const materialWindows = new THREE.PointsMaterial({ size: 0.85, vertexColors: true, transparent: true, opacity: 0.94, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false })
-    this.environment.add(new THREE.Points(geometryWindows, materialWindows))
-  }
-
-  private buildDawnVeils() {
-    const material = new THREE.LineBasicMaterial({ color: '#fff1df', transparent: true, opacity: 0.15, depthWrite: false })
-    for (let band = 0; band < 7; band++) {
-      const points: number[] = []
-      for (let i = 0; i < 34; i++) {
-        const x = -100 + i * 6
-        const z = -120 - band * 25 + Math.sin(i * 0.3 + band) * 8
-        points.push(x, 12 + band * 3 + Math.sin(i * 0.2) * 2, z)
-      }
-      const geometry = new THREE.BufferGeometry()
-      geometry.setAttribute('position', new THREE.Float32BufferAttribute(points, 3))
-      this.environment.add(new THREE.Line(geometry, material))
-    }
-  }
-
-  private buildSnow() {
-    const random = mulberry32(8400 + Number(this.config.index))
-    const max = 620
-    const positions = new Float32Array(max * 3)
-    for (let i = 0; i < max; i++) {
-      positions[i * 3] = (random() - 0.5) * 100
-      positions[i * 3 + 1] = random() * 48 - 12
-      positions[i * 3 + 2] = (random() - 0.5) * 115
-    }
-    const geometry = new THREE.BufferGeometry()
-    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-    geometry.setDrawRange(0, this.snowCount)
-    const material = new THREE.PointsMaterial({ color: this.config.kind === 'canyon' ? '#ffe1ce' : '#ffffff', size: this.config.kind === 'city' ? 0.075 : 0.105, transparent: true, opacity: 0.58, depthWrite: false })
-    this.snow = new THREE.Points(geometry, material)
-    this.snowPositions = positions
-    this.snow.visible = this.snowEnabled
-    this.environment.add(this.snow)
-  }
-
-  private updateSnow(dt: number) {
-    if (!this.snow || !this.snowPositions || !this.snowEnabled) return
-    const speed = this.reducedMotion ? 0.35 : 1
-    const wind = this.config.kind === 'canyon' ? 2.4 : this.config.kind === 'city' ? 0.8 : 0.45
-    for (let i = 0; i < this.snowCount; i++) {
-      const p = i * 3
-      this.snowPositions[p + 1] -= dt * speed * (0.65 + (i % 7) * 0.09)
-      this.snowPositions[p] += dt * speed * wind * (0.25 + (i % 5) * 0.06)
-      if (this.snowPositions[p + 1] < -12) this.snowPositions[p + 1] = 36
-      if (this.snowPositions[p] > 50) this.snowPositions[p] = -50
-    }
-    this.snow.geometry.attributes.position.needsUpdate = true
-    this.snow.position.set(this.camera.position.x, this.camera.position.y - 5, this.camera.position.z - 16)
+  private finish(state: 'gameover' | 'victory', reason: string) {
+    if (this.state !== 'playing') return
+    this.state = state
+    this.reason = reason
+    const distance = Math.floor(this.rider.distance)
+    const key = `lumi.best.${this.config.id}.${this.mode}`
+    const previous = storage.get<number>(key, 0)
+    this.newBest = distance > previous
+    if (this.newBest) storage.set(key, distance)
+    this.bestDistance = Math.max(previous, distance)
+    this.emitState()
+    this.emitHud(true)
   }
 
   update(dt: number) {
-    if (this.paused) return
     this.elapsed += dt
-    this.updateSnow(dt)
-    if (this.view === 'menu') this.updateMenuCamera()
-    else if (this.cameraMode === 'cruise') this.updateCruiseCamera()
-    else this.updateFreeCamera(dt)
+    if (this.state === 'playing') this.updateCourse(dt)
+    else if (this.state === 'gameover') this.rider.updateCrash(dt)
+    if (this.state !== 'paused') {
+      this.particles.update(dt * (this.reducedMotion ? 0.45 : 1), this.rider.x, this.rider.groundY + 3, this.rider.z, this.config.kind === 'canyon' ? 1.2 : 0.2)
+      this.updateCamera(dt)
+      this.updateSun()
+      this.terrain.update(this.rider.z)
+      this.guides.update(this.rider.z)
+      this.skyRoot.position.set(this.rider.x, this.rider.groundY, this.rider.z)
+    }
+    this.hudTimer -= dt
+    if (this.hudTimer <= 0) this.emitHud()
   }
 
-  private updateMenuCamera() {
-    const t = this.elapsed * (this.reducedMotion ? 0.15 : 1)
-    const z = -50
-    const center = this.pathCenter(z)
-    const orbit = this.reducedMotion ? 0 : Math.sin(t * 0.055)
-    this.desiredPosition.set(center + 24 + orbit * 9, this.heightAt(center, z) + 17 + Math.sin(t * 0.09) * 1.2, 30 + Math.cos(t * 0.055) * 6)
-    this.camera.position.lerp(this.desiredPosition, 0.025)
-    this.lookTarget.set(center - 5, this.heightAt(center, z) + 4.5, z - 25)
+  private updateCamera(dt: number, immediate = false) {
+    if (this.state === 'menu') {
+      const sway = this.reducedMotion ? 0 : Math.sin(this.elapsed * 0.12) * 0.55
+      this.desiredCamera.set(this.rider.x + 10 + sway, this.rider.groundY + 5.7, 13)
+      this.lookTarget.set(this.rider.x - 2.8, this.rider.groundY + 1.0, -10)
+    } else {
+      const speedRatio = clamp(this.rider.speed / 34, 0, 1)
+      const distance = this.config.camera.distance * (0.88 + speedRatio * 0.16)
+      this.desiredCamera.set(this.rider.x - this.rider.steer * 0.75, this.rider.groundY + this.config.camera.height * 0.82 + this.rider.air * 0.22, this.rider.z + distance)
+      let nearbyGate: CourseEntity | undefined
+      let gateDistance = Infinity
+      for (const entity of this.entities) {
+        if (entity.role !== 'gate') continue
+        const distanceToGate = Math.abs(entity.z - this.rider.z)
+        if (distanceToGate < 9 && distanceToGate < gateDistance) {
+          nearbyGate = entity
+          gateDistance = distanceToGate
+        }
+      }
+      if (nearbyGate) {
+        // Keep the camera between the posts while the rider may be taking an edge line.
+        const alignment = 1 - THREE.MathUtils.smoothstep(gateDistance, 2, 9)
+        this.desiredCamera.x = THREE.MathUtils.lerp(this.desiredCamera.x, nearbyGate.x, alignment * 0.9)
+      }
+      const cameraGround = this.heightAt(this.desiredCamera.x, this.desiredCamera.z)
+      this.desiredCamera.y = Math.max(this.desiredCamera.y, cameraGround + 2.1)
+      this.lookTarget.set(this.rider.x + this.rider.steer * 1.25, this.rider.groundY + 1.1 + this.rider.air * 0.18, this.rider.z - 9.5)
+      const targetFov = this.config.camera.fov + speedRatio * 5
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 4, dt)
+      this.camera.updateProjectionMatrix()
+    }
+    if (immediate) this.camera.position.copy(this.desiredCamera)
+    else this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, this.desiredCamera.x, 5, dt)
+    if (!immediate) {
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, this.desiredCamera.y, 5, dt)
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, this.desiredCamera.z, 7, dt)
+    }
+    if (this.shake > 0.001) {
+      this.camera.position.x += Math.sin(this.elapsed * 91) * this.shake
+      this.camera.position.y += Math.cos(this.elapsed * 73) * this.shake * 0.5
+      this.shake = THREE.MathUtils.damp(this.shake, 0, 8, dt)
+    }
     this.camera.lookAt(this.lookTarget)
   }
 
-  private updateCruiseCamera() {
-    const t = this.elapsed * (this.reducedMotion ? 0.08 : 1)
-    const z = -52 + Math.cos(t * 0.042) * 88
-    const x = this.pathCenter(z) + Math.sin(t * 0.11) * 3.5
-    const y = this.heightAt(x, z) + this.config.camera.height + 1.8
-    this.desiredPosition.set(x, y, z)
-    this.camera.position.lerp(this.desiredPosition, 0.035)
-    const aheadZ = z - 30
-    const aheadX = this.pathCenter(aheadZ)
-    this.lookTarget.set(aheadX, this.heightAt(aheadX, aheadZ) + 2.4, aheadZ)
-    this.camera.lookAt(this.lookTarget)
-  }
+  render() { this.pipeline.render() }
 
-  private updateFreeCamera(dt: number) {
-    const look = this.input.consumeLook()
-    this.freeYaw += look.yaw
-    this.freePitch = clamp(this.freePitch + look.pitch, -0.08, 1.08)
-    const speed = dt * 15
-    const forwardX = -Math.sin(this.freeYaw)
-    const forwardZ = -Math.cos(this.freeYaw)
-    const rightX = Math.cos(this.freeYaw)
-    const rightZ = -Math.sin(this.freeYaw)
-    this.freeTarget.x += (forwardX * this.input.moveZ + rightX * this.input.moveX) * speed
-    this.freeTarget.z += (forwardZ * this.input.moveZ + rightZ * this.input.moveX) * speed
-    this.freeTarget.x = clamp(this.freeTarget.x, -75, 75)
-    this.freeTarget.z = clamp(this.freeTarget.z, -285, 42)
-    const ground = this.heightAt(this.freeTarget.x, this.freeTarget.z)
-    this.freeTarget.y = THREE.MathUtils.lerp(this.freeTarget.y, ground + 3, 0.12)
-    const horizontal = Math.cos(this.freePitch) * this.freeDistance
-    this.desiredPosition.set(
-      this.freeTarget.x + Math.sin(this.freeYaw) * horizontal,
-      this.freeTarget.y + Math.sin(this.freePitch) * this.freeDistance,
-      this.freeTarget.z + Math.cos(this.freeYaw) * horizontal,
-    )
-    this.camera.position.lerp(this.desiredPosition, 0.2)
-    this.camera.lookAt(this.freeTarget)
-  }
-
-  render() {
-    this.renderer.render(this.scene, this.camera)
-  }
-
-  getProbe() {
-    const p = this.view === 'preview' && this.cameraMode === 'free' ? this.freeTarget : this.camera.position
-    return { x: p.x, y: p.y, z: p.z }
-  }
-
-  getStats() {
-    return {
-      scene: this.config.id,
-      calls: this.renderer.info.render.calls,
-      triangles: this.renderer.info.render.triangles,
-      view: this.view,
-      cameraMode: this.cameraMode,
+  recordFrame(dt: number) {
+    this.frameCount++
+    this.fpsTime += dt
+    this.adaptTimer += dt
+    if (this.fpsTime >= 1) {
+      this.fps = this.frameCount / this.fpsTime
+      this.frameCount = 0
+      this.fpsTime = 0
+    }
+    if (this.adaptTimer >= 3) {
+      this.pipeline.adapt(this.fps)
+      this.adaptTimer = 0
     }
   }
 
-  private disposeGroup(group: THREE.Group) {
-    const geometries = new Set<THREE.BufferGeometry>()
-    const materials = new Set<THREE.Material>()
-    const textures = new Set<THREE.Texture>()
-    group.traverse((object) => {
-      if (object instanceof THREE.Mesh || object instanceof THREE.Points || object instanceof THREE.Line) {
-        geometries.add(object.geometry)
-        const mats = Array.isArray(object.material) ? object.material : [object.material]
-        mats.forEach((mat) => materials.add(mat))
-      }
+  private readBest() {
+    return storage.get<number>(`lumi.best.${this.config.id}.${this.mode}`, 0)
+  }
+
+  private emitState() { this.callbacks.onState?.(this.state) }
+
+  private emitHud(force = false) {
+    if (!force && this.hudTimer > 0) return
+    this.hudTimer = 0.08
+    this.callbacks.onHud?.({
+      state: this.state, score: this.score, distance: this.rider.distance,
+      speed: this.rider.speed * 3.6, timeLeft: this.timeLeft, combo: this.combo,
+      message: this.message, gates: this.gates, progress: Math.min(1, this.rider.distance / CHALLENGE_DISTANCE),
+      bestDistance: this.bestDistance, reason: this.reason, newBest: this.newBest,
     })
-    materials.forEach((material) => {
-      Object.values(material).forEach((value) => {
-        if (value instanceof THREE.Texture) textures.add(value)
-      })
-    })
-    geometries.forEach((geometry) => geometry.dispose())
-    textures.forEach((texture) => texture.dispose())
-    materials.forEach((material) => material.dispose())
+  }
+
+  setQuality(quality: Quality) {
+    this.quality = quality
+    this.pipeline.setQuality(quality)
+    const mobile = window.innerWidth < 900 || window.matchMedia('(pointer: coarse)').matches
+    this.setShadowSize(quality === 'high' ? 2048 : quality === 'low' || mobile ? 512 : 1024)
+    this.particles.setQuality(quality === 'low' ? 150 : quality === 'high' ? 580 : mobile ? 260 : 420, this.snowEnabled)
+  }
+
+  setReducedMotion(reduced: boolean) { this.reducedMotion = reduced }
+  setSnowEnabled(enabled: boolean) {
+    this.snowEnabled = enabled
+    this.setQuality(this.quality)
+  }
+  setTouch(control: TouchControl, active: boolean) { this.input.setVirtual(control, active) }
+  touchJump() { this.input.jump() }
+
+  getProbe() {
+    return { x: this.rider.x, y: this.rider.groundY + this.rider.air, z: this.rider.z, air: this.rider.air, speed: this.rider.speed, state: this.state, score: this.score, distance: this.rider.distance }
+  }
+
+  getStats() {
+    const gl = this.renderer.getContext()
+    const extension = gl.getExtension('WEBGL_debug_renderer_info')
+    const gpu = extension ? String(gl.getParameter(extension.UNMASKED_RENDERER_WEBGL)) : 'WebGL2 renderer'
+    return {
+      scene: this.config.id, state: this.state, fps: Math.round(this.fps),
+      calls: this.renderer.info.render.calls, triangles: this.renderer.info.render.triangles,
+      entities: this.entities.length, geometries: this.renderer.info.memory.geometries,
+      textures: this.renderer.info.memory.textures, gpu,
+    }
+  }
+
+  /** Deterministic verification hooks are only exposed by boot when ?verify=1 is present. */
+  verifyFinish(victory: boolean) {
+    if (this.state !== 'playing') return
+    if (victory) {
+      this.rider.distance = CHALLENGE_DISTANCE
+      this.score = Math.floor(CHALLENGE_DISTANCE * 10 + this.bonusScore)
+      this.finish('victory', '抵达终点，雪境为你亮起')
+    } else {
+      this.rider.crash()
+      this.finish('gameover', '验证：碰撞结束与重开')
+    }
+  }
+
+  verifyNearObstacle() {
+    const obstacle = this.entities.find((entity) => entity.role === 'obstacle' && entity.z < this.rider.z - 5)
+    if (!obstacle) return null
+    return { x: obstacle.x, z: obstacle.z, kind: obstacle.kind }
+  }
+
+  verifyApproachObstacle() {
+    if (this.state !== 'playing') return false
+    const obstacle = this.entities.find((entity) => entity.role === 'obstacle' && entity.z < this.rider.z - 5)
+    if (!obstacle) return false
+    this.rider.x = obstacle.x
+    this.rider.z = obstacle.z + obstacle.halfDepth + 1
+    this.rider.groundY = this.heightAt(this.rider.x, this.rider.z)
+    this.rider.air = 0
+    this.rider.speed = 20
+    this.lastPlayerZ = this.rider.z
+    return true
+  }
+
+  verifyWarp(distance: number) {
+    if (this.state !== 'playing') return
+    const safeDistance = clamp(distance, 0, CHALLENGE_DISTANCE - 2)
+    this.clearCourse()
+    this.rider.x = this.pathCenter(-safeDistance)
+    this.rider.z = -safeDistance
+    this.rider.distance = safeDistance
+    this.rider.groundY = this.heightAt(this.rider.x, this.rider.z)
+    this.rider.air = 0
+    this.lastPlayerZ = this.rider.z
+    this.nextCourseZ = this.rider.z - 25
+    this.nextDecorZ = this.rider.z + 20
+    this.nextLandmarkZ = this.rider.z - 80
+    this.terrain.build(this.config, this.rider.z)
+    this.updateCamera(1 / 60, true)
   }
 
   dispose() {
-    this.input.dispose()
     this.resizeObserver?.disconnect()
-    if (this.wheelHandler) this.canvas.removeEventListener('wheel', this.wheelHandler)
-    this.disposeGroup(this.environment)
-    this.disposeGroup(this.assetRoot)
-    this.environment.clear()
-    this.assetRoot.clear()
+    this.input.dispose()
+    this.clearCourse()
+    this.terrain.dispose()
+    this.guides.dispose()
+    this.particles.dispose()
+    this.pipeline.dispose()
+    this.pmremTarget?.dispose()
+    for (const pool of this.pools.values()) pool.length = 0
   }
 }

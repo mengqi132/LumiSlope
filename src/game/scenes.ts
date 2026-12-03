@@ -66,8 +66,8 @@ export const SCENES: SceneConfig[] = [
   {
     id: 'glass-glacier', kind: 'glacier', index: '03', name: '琉璃冰谷', english: 'GLASS GLACIER',
     short: '光穿过冰，路留在蓝色里。',
-    description: '冰青与钴蓝交叠的透明世界。雪线沿冰谷延伸，冷色高光勾勒出尚未接入的冰拱位置。',
-    tags: ['蓝冰峡谷', '低摩擦', '远景奇观'], difficulty: 3,
+    description: '冰青与钴蓝交叠的透明世界。沿雪线穿越真实冰拱，在冷色高光与低摩擦雪面上选择路线。',
+    tags: ['蓝冰峡谷', '低摩擦', '冰拱穿行'], difficulty: 3,
     colors: { skyTop: '#236aa2', skyHorizon: '#a5e4ed', skyBottom: '#d8f0f2', fog: '#86c9d9', snow: '#e2f3f5', snowShadow: '#5fa8c5', mountain: '#24638e', accent: '#68f0eb', secondary: '#477bd2', sun: '#dffcff' },
     light: { sunIntensity: 2.2, ambientIntensity: 1.35, elevation: 0.72, azimuth: 0.65 },
     fog: { near: 100, far: 440 }, terrain: { slope: 0.09, rolling: 4.5, waves: 1.15, pathWidth: 11, pathBend: 11 },
@@ -76,8 +76,8 @@ export const SCENES: SceneConfig[] = [
   {
     id: 'lantern-village', kind: 'village', index: '04', name: '灯雪村', english: 'LANTERN VILLAGE',
     short: '每一盏灯，都是回家的方向。',
-    description: '蓝调时刻覆盖安静山村。暖光沿主街渐次亮起，屋顶雪道与河谷桥线在暮色中等待正式建筑资产。',
-    tags: ['蓝调雪夜', '暖光街巷', '路线选择'], difficulty: 3,
+    description: '蓝调时刻覆盖安静山村。木屋暖光沿雪道亮起，河谷桥与屋顶轮廓在暮色中构成温柔地标。',
+    tags: ['蓝调雪夜', '暖光木屋', '桥梁地标'], difficulty: 3,
     colors: { skyTop: '#171d42', skyHorizon: '#6f6686', skyBottom: '#9b8c9c', fog: '#4c5572', snow: '#cbd4e3', snowShadow: '#596985', mountain: '#262e4d', accent: '#ffbd72', secondary: '#e77c65', sun: '#f3b29c' },
     light: { sunIntensity: 0.85, ambientIntensity: 1.15, elevation: 0.16, azimuth: 0.85 },
     fog: { near: 70, far: 330 }, terrain: { slope: 0.07, rolling: 2.4, waves: 0.55, pathWidth: 7, pathBend: 9 },
@@ -86,8 +86,8 @@ export const SCENES: SceneConfig[] = [
   {
     id: 'scarlet-pass', kind: 'canyon', index: '05', name: '绯霞山口', english: 'SCARLET PASS',
     short: '跃过风，也跃过整片晚霞。',
-    description: '红岩、长坡与紫褐阴影构成峡谷。低角度霞光强调坡脊，风旗和侧风系统将在资产接入后加入。',
-    tags: ['红岩峡谷', '大腾空', '侧风'], difficulty: 4,
+    description: '红岩、长坡与紫褐阴影构成峡谷。沿低角度霞光穿过岩拱，借助跳台完成更远的腾空。',
+    tags: ['红岩峡谷', '大腾空', '跳台飞跃'], difficulty: 4,
     colors: { skyTop: '#665783', skyHorizon: '#f59a79', skyBottom: '#f4c68f', fog: '#c58d86', snow: '#f0ded6', snowShadow: '#a27687', mountain: '#8e4f55', accent: '#ffd083', secondary: '#dc655c', sun: '#ffd08a' },
     light: { sunIntensity: 2.8, ambientIntensity: 0.95, elevation: 0.18, azimuth: -1.05 },
     fog: { near: 110, far: 520 }, terrain: { slope: 0.105, rolling: 6.2, waves: 1.45, pathWidth: 10, pathBend: 12 },
@@ -96,7 +96,7 @@ export const SCENES: SceneConfig[] = [
   {
     id: 'neon-summit', kind: 'city', index: '06', name: '霓光雪都', english: 'NEON SUMMIT',
     short: '在城市睡着以后，滑过天际线。',
-    description: '深紫夜空下的屋顶雪道。霓青导航线与远方窗光勾出城市轮廓，正式楼体和屋顶机关将在此接入。',
+    description: '深紫夜空下的屋顶雪道。霓青导航线穿过真实楼体与窗光，屋顶设备成为最后一段技巧考验。',
     tags: ['屋顶雪道', '霓虹夜景', '综合技巧'], difficulty: 5,
     colors: { skyTop: '#100e2b', skyHorizon: '#342457', skyBottom: '#56335f', fog: '#26203f', snow: '#b9c4da', snowShadow: '#4f527a', mountain: '#1d1938', accent: '#51eee5', secondary: '#ef62b0', sun: '#a18bd4' },
     light: { sunIntensity: 0.85, ambientIntensity: 1.08, elevation: 0.42, azimuth: 0.25 },
@@ -107,7 +107,7 @@ export const SCENES: SceneConfig[] = [
 
 export const MODES = {
   endless: { name: '无尽滑行', english: 'ENDLESS', note: '持续生成雪道，刷新最远距离' },
-  challenge: { name: '限时挑战', english: 'CHALLENGE', note: '固定路线，穿越计时门完成目标' },
+  challenge: { name: '限时挑战', english: 'CHALLENGE', note: '75 秒内滑行 1200 米，穿门可加时' },
 } as const
 
 export function getScene(index: number): SceneConfig {
