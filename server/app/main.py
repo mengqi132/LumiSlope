@@ -44,7 +44,11 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title='LumiSlope API', version='1.0.0', lifespan=lifespan)
+app = FastAPI(
+    title='LumiSlope API', version='1.0.0', lifespan=lifespan,
+    # This service uses ordinary Uvicorn logs; avoid optional OTEL provider conflicts on hosts.
+    telemetry={'tracing': False, 'metrics': False, 'logs': False, 'operation_spans': False, 'auto_configure': False},
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=['https://mengqi132.github.io', 'http://localhost:7100', 'http://127.0.0.1:7100'],
