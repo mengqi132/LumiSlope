@@ -14,7 +14,7 @@ interface AssetSpec {
 
 /** Authored Tripo/Blender models are normalized once, then instanced with shared GPU data. */
 const SPECS: Record<AssetId, AssetSpec> = {
-  skier: { height: 1.76, yaw: -Math.PI / 2, roughness: 0.64 },
+  skier: { height: 1.76, yaw: Math.PI / 2, roughness: 0.64 },
   pine: { height: 10, roughness: 0.9 },
   rocks: { height: 2.2, roughness: 0.88 },
   log: { height: 1.15, yaw: Math.PI / 2, roughness: 0.92 },

@@ -8,9 +8,11 @@ import { TerrainSystem } from './terrain'
 import { SnowParticles } from './particles'
 import { RenderPipeline } from './rendering'
 import { RouteGuides } from './guides'
+import { CourseFences } from './fences'
 import { storage } from './storage'
 
-export type WorldState = 'menu' | 'playing' | 'paused' | 'gameover' | 'victory'
+export type WorldState = 'menu' | 'countdown' | 'playing' | 'paused' | 'gameover' | 'victory'
+export type CameraView = 'first' | 'third'
 export type SoundEvent = 'jump' | 'land' | 'gate' | 'near' | 'crash'
 
 export interface HudSnapshot {
@@ -26,17 +28,21 @@ export interface HudSnapshot {
   bestDistance: number
   reason: string
   newBest: boolean
+  countdown: number
+  cameraView: CameraView
 }
 
+type EntityKind = AssetId | 'hurdle'
+
 interface CourseEntity {
-  kind: AssetId
+  kind: EntityKind
   root: THREE.Group
   x: number
   z: number
   halfWidth: number
   halfDepth: number
   height: number
-  role: 'obstacle' | 'gate' | 'ramp' | 'landmark' | 'decor'
+  role: 'obstacle' | 'hurdle' | 'gate' | 'ramp' | 'landmark' | 'decor'
   passed: boolean
   triggered: boolean
 }
@@ -70,6 +76,7 @@ export class LumiWorld {
   readonly rider: Rider
   private terrain: TerrainSystem
   private guides: RouteGuides
+  private fences: CourseFences
   private particles = new SnowParticles()
   private pipeline: RenderPipeline
   private courseRoot = new THREE.Group()
@@ -77,7 +84,7 @@ export class LumiWorld {
   private skyRoot = new THREE.Group()
   private lightRoot = new THREE.Group()
   private entities: CourseEntity[] = []
-  private pools = new Map<AssetId, THREE.Group[]>()
+  private pools = new Map<EntityKind, THREE.Group[]>()
   private config: SceneConfig
   private callbacks: WorldCallbacks
   private state: WorldState = 'menu'
@@ -87,7 +94,7 @@ export class LumiWorld {
   private sunTarget = new THREE.Object3D()
   private resizeObserver?: ResizeObserver
   private pmremTarget?: THREE.WebGLRenderTarget
-  private nextCourseZ = -30
+  private nextCourseZ = -54
   private nextDecorZ = 15
   private nextLandmarkZ = -125
   private courseRow = 0
@@ -98,6 +105,11 @@ export class LumiWorld {
   private combo = 1
   private gates = 0
   private timeLeft = CHALLENGE_TIME
+  private countdownTime = 0
+  private resumeState: 'playing' | 'countdown' = 'playing'
+  private runStartZ = 0
+  private runSerial = 0
+  private cameraView: CameraView = 'third'
   private message = ''
   private messageTime = 0
   private reason = ''
@@ -132,8 +144,9 @@ export class LumiWorld {
     this.rider = new Rider(assets, this.heightAt)
     this.terrain = new TerrainSystem(this.heightAt, config)
     this.guides = new RouteGuides(this.heightAt, this.pathCenter, config)
+    this.fences = new CourseFences(this.heightAt, this.pathCenter, config)
     this.pipeline = new RenderPipeline(renderer, this.scene, this.camera, canvas)
-    this.scene.add(this.skyRoot, this.lightRoot, this.terrain.group, this.guides.group, this.decorRoot, this.courseRoot, this.rider.root, this.particles.snow, this.particles.spray)
+    this.scene.add(this.skyRoot, this.lightRoot, this.terrain.group, this.guides.group, this.fences.group, this.decorRoot, this.courseRoot, this.rider.root, this.particles.snow, this.particles.spray)
     this.lightRoot.add(this.sun, this.sunTarget)
     this.sun.target = this.sunTarget
     this.bestDistance = this.readBest()
@@ -179,6 +192,10 @@ export class LumiWorld {
     this.terrain.build(this.config, this.rider.z)
     this.guides.setScene(this.config)
     this.guides.update(this.rider.z)
+    this.fences.setScene(this.config)
+    this.fences.update(this.rider.z, true)
+    this.skyRoot.position.set(this.rider.x, this.rider.groundY, this.rider.z)
+    this.updateSun()
     this.particles.reset(this.rider.x, this.rider.groundY + 4, this.rider.z)
   }
 
@@ -295,53 +312,66 @@ export class LumiWorld {
 
   setScene(config: SceneConfig) {
     this.config = config
-    this.camera.fov = config.camera.fov
-    this.camera.updateProjectionMatrix()
+    this.state = 'menu'
     this.bestDistance = this.readBest()
     this.clearCourse()
+    // Reset the subject before rebuilding so terrain, sky, lights and camera share one complete panorama.
+    this.rider.reset(this.pathCenter(0) + 3.2, -4)
+    this.rider.speed = 0
     this.buildScene()
     this.resetMenu()
+    this.pipeline.resize()
   }
 
   private resetMenu() {
     this.state = 'menu'
+    this.countdownTime = 0
     this.rider.reset(this.pathCenter(0) + 3.2, -4)
     this.rider.speed = 0
     this.rider.root.rotation.y = -0.22
-    this.camera.position.set(this.rider.x + 10, this.rider.groundY + 5.7, 13)
-    this.lookTarget.set(this.rider.x - 2.8, this.rider.groundY + 1.0, -10)
-    this.camera.lookAt(this.lookTarget)
+    this.rider.root.visible = true
+    this.camera.fov = this.config.camera.fov + 4
+    this.camera.updateProjectionMatrix()
     this.clearCourse()
-    this.seedGeneration()
-    while (this.nextDecorZ > -290) this.generateDecor()
-    while (this.nextLandmarkZ > -290) this.generateLandmark()
+    this.seedGeneration(-4, 8101 + Number(this.config.index) * 7919)
+    while (this.nextDecorZ > this.rider.z - 290) this.generateDecor()
+    while (this.nextLandmarkZ > this.rider.z - 290) this.generateLandmark()
+    this.updateCamera(1 / 60, true)
     this.emitState()
     this.emitHud(true)
   }
 
   start(mode: GameMode) {
     this.mode = mode
-    this.state = 'playing'
+    this.state = 'countdown'
+    this.countdownTime = 3
     this.score = 0
     this.bonusScore = 0
     this.combo = 1
     this.gates = 0
     this.timeLeft = CHALLENGE_TIME
     this.reason = ''
-    this.message = mode === 'challenge' ? '穿过蓝门可延长 1.5 秒' : '循光而下，滑得更远'
-    this.messageTime = 4
+    this.message = ''
+    this.messageTime = 0
     this.newBest = false
     this.bestDistance = this.readBest()
     this.clearCourse()
-    this.rider.reset(this.pathCenter(0), 0)
-    this.lastPlayerZ = 0
-    this.terrain.build(this.config, 0)
-    this.terrain.resetTrail()
-    this.seedGeneration()
-    while (this.nextCourseZ > -310) this.generateCourse()
-    while (this.nextDecorZ > -310) this.generateDecor()
-    while (this.nextLandmarkZ > -310) this.generateLandmark()
+    const randomValues = new Uint32Array(2)
+    crypto.getRandomValues(randomValues)
+    this.runStartZ = -(randomValues[0] % 181)
+    this.seedGeneration(this.runStartZ, randomValues[1] ^ (++this.runSerial * 0x9e3779b9))
+    const startX = this.pathCenter(this.runStartZ) + (this.random() - 0.5) * this.config.terrain.pathWidth * 0.44
+    this.rider.reset(startX, this.runStartZ)
+    this.rider.speed = 0
+    this.lastPlayerZ = this.runStartZ
+    this.terrain.build(this.config, this.runStartZ)
+    this.fences.update(this.runStartZ, true)
+    while (this.nextCourseZ > this.runStartZ - 330) this.generateCourse()
+    while (this.nextDecorZ > this.runStartZ - 330) this.generateDecor()
+    while (this.nextLandmarkZ > this.runStartZ - 330) this.generateLandmark()
     this.input.clearActions()
+    this.camera.fov = this.config.camera.fov
+    this.camera.updateProjectionMatrix()
     this.updateCamera(1 / 60, true)
     this.emitState()
     this.emitHud(true)
@@ -350,18 +380,21 @@ export class LumiWorld {
   returnToMenu() { this.resetMenu() }
 
   setPaused(paused: boolean) {
-    if (paused && this.state === 'playing') this.state = 'paused'
-    else if (!paused && this.state === 'paused') this.state = 'playing'
+    if (paused && (this.state === 'playing' || this.state === 'countdown')) {
+      this.resumeState = this.state
+      this.state = 'paused'
+    } else if (!paused && this.state === 'paused') this.state = this.resumeState
     else return
     this.input.clearActions()
     this.emitState()
+    this.emitHud(true)
   }
 
-  private seedGeneration() {
-    this.random = mulberry32(8101 + Number(this.config.index) * 7919 + (this.mode === 'challenge' ? 17 : 0))
-    this.nextCourseZ = -30
-    this.nextDecorZ = 15
-    this.nextLandmarkZ = -125
+  private seedGeneration(startZ: number, seed: number) {
+    this.random = mulberry32(seed ^ (Number(this.config.index) * 7919) ^ (this.mode === 'challenge' ? 17 : 0))
+    this.nextCourseZ = startZ - 54
+    this.nextDecorZ = startZ + 18
+    this.nextLandmarkZ = startZ - 135
     this.courseRow = 0
     this.decorRow = 0
     this.landmarkRow = 0
@@ -410,6 +443,64 @@ export class LumiWorld {
     this.entities.push({ kind, root, x, z, halfWidth, halfDepth, height: size.y, role, passed: false, triggered: false })
   }
 
+  private createHurdle() {
+    const root = new THREE.Group()
+    root.name = 'jump-only-log-hurdle'
+    const log = this.assets.create('log')
+    root.add(log)
+    const poleGeometry = new THREE.CylinderGeometry(0.045, 0.065, 1.65, 8)
+    const poleMaterial = new THREE.MeshStandardMaterial({ color: '#394653', roughness: 0.72 })
+    const flagGeometry = new THREE.BufferGeometry()
+    flagGeometry.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0.8, 0.24, 0, 0, 0.48, 0], 3))
+    flagGeometry.computeVertexNormals()
+    const flagMaterial = new THREE.MeshStandardMaterial({ color: this.config.colors.secondary, emissive: this.config.colors.secondary, emissiveIntensity: 0.28, side: THREE.DoubleSide })
+    const poles: THREE.Mesh[] = []
+    const flags: THREE.Mesh[] = []
+    for (let side = 0; side < 2; side++) {
+      const pole = new THREE.Mesh(poleGeometry, poleMaterial)
+      pole.castShadow = true
+      const flag = new THREE.Mesh(flagGeometry, flagMaterial)
+      root.add(pole, flag)
+      poles.push(pole)
+      flags.push(flag)
+    }
+    root.userData.log = log
+    root.userData.poles = poles
+    root.userData.flags = flags
+    return root
+  }
+
+  private spawnHurdle(z: number) {
+    const pool = this.pools.get('hurdle') ?? []
+    this.pools.set('hurdle', pool)
+    const root = pool.pop() ?? this.createHurdle()
+    root.visible = true
+    root.scale.set(1, 1, 1)
+    root.rotation.set(0, 0, 0)
+    const x = this.pathCenter(z)
+    const groundY = this.heightAt(x, z) - 0.03
+    root.position.set(x, groundY, z)
+    const targetWidth = this.config.terrain.pathWidth * 3.5
+    const log = root.userData.log as THREE.Group
+    const logSize = this.assets.getSize('log')
+    log.scale.set(targetWidth / Math.max(0.1, logSize.x), 0.9, 0.9)
+    const poles = root.userData.poles as THREE.Mesh[]
+    const flags = root.userData.flags as THREE.Mesh[]
+    for (let side = 0; side < 2; side++) {
+      const sign = side === 0 ? -1 : 1
+      const poleX = sign * targetWidth * 0.5
+      const localGround = this.heightAt(x + poleX, z) - groundY
+      poles[side].position.set(poleX, localGround + 0.825, 0)
+      flags[side].position.set(poleX, localGround + 1.12, 0)
+      flags[side].scale.x = sign
+      const material = flags[side].material as THREE.MeshStandardMaterial
+      material.color.set(this.config.colors.secondary)
+      material.emissive.set(this.config.colors.secondary)
+    }
+    this.courseRoot.add(root)
+    this.entities.push({ kind: 'hurdle', root, x, z, halfWidth: targetWidth * 0.5, halfDepth: 0.55, height: 1.03, role: 'hurdle', passed: false, triggered: false })
+  }
+
   private generateCourse() {
     const z = this.nextCourseZ
     const center = this.pathCenter(z)
@@ -417,6 +508,8 @@ export class LumiWorld {
     const row = this.courseRow++
     if (row === 0 || row % 5 === 0) {
       this.spawn('gate', center, z, 'gate', 1.05)
+    } else if (row === 9 || (row > 15 && this.random() < 0.08)) {
+      this.spawnHurdle(z)
     } else if (row === 2 || row % 7 === 3) {
       const lane = row === 2 ? 0 : (this.random() - 0.5) * width * 0.85
       this.spawn('ramp', center + lane, z, 'ramp', 1.05)
@@ -448,7 +541,7 @@ export class LumiWorld {
     const row = this.decorRow++
     const sides = this.config.kind === 'forest' ? [-1, 1] : [row % 2 ? -1 : 1]
     for (const side of sides) {
-      const distance = width + 9 + this.random() * 20
+      const distance = width + 13 + this.random() * 22
       const x = center + side * distance
       let kind: AssetId = 'pine'
       let scale = 0.68 + this.random() * 0.65
@@ -464,15 +557,17 @@ export class LumiWorld {
   private generateLandmark() {
     const z = this.nextLandmarkZ
     const center = this.pathCenter(z)
+    const width = this.config.terrain.pathWidth
     const row = this.landmarkRow++
-    if (this.config.kind === 'glacier') this.spawn('ice-arch', center, z, 'landmark', 1.2)
-    else if (this.config.kind === 'canyon') this.spawn('rock-arch', center, z, 'landmark', 1.35)
+    const side = row % 2 ? 1 : -1
+    if (this.config.kind === 'glacier') this.spawn('ice-arch', center + side * (width + 22), z, 'landmark', 1.2)
+    else if (this.config.kind === 'canyon') this.spawn('rock-arch', center + side * (width + 24), z, 'landmark', 1.35)
     else if (this.config.kind === 'village') {
-      this.spawn('bridge', center, z, 'landmark', 1.1)
-      this.spawn('chalet', center + this.config.terrain.pathWidth + 15, z - 12, 'decor', 1.05, -0.25)
+      this.spawn('bridge', center - width - 20, z, 'landmark', 1.1)
+      this.spawn('chalet', center + width + 20, z - 12, 'decor', 1.05, -0.25)
     } else if (this.config.kind === 'city') {
-      this.spawn('tower', center - 32, z, 'decor', 1.1 + row * 0.08, 0.15)
-      this.spawn('tower', center + 36, z - 20, 'decor', 0.9 + row * 0.06, -0.18)
+      this.spawn('tower', center - width - 30, z, 'decor', 1.1 + row * 0.08, 0.15)
+      this.spawn('tower', center + width + 32, z - 20, 'decor', 0.9 + row * 0.06, -0.18)
     }
     this.nextLandmarkZ -= 155
   }
@@ -566,6 +661,26 @@ export class LumiWorld {
         }
         continue
       }
+      if (entity.role === 'hurdle') {
+        if (!entity.passed && Math.abs(dz) < entity.halfDepth + 0.65 && dx < entity.halfWidth && this.rider.air < entity.height) {
+          entity.passed = true
+          this.callbacks.onSound?.('crash')
+          this.shake = this.reducedMotion ? 0 : 0.48
+          this.rider.crash()
+          this.finish('gameover', '低栏横跨雪道，需要提前起跳越过')
+          return
+        }
+        if (!entity.passed && previousZ >= entity.z && this.rider.z < entity.z) {
+          entity.passed = true
+          if (dx < entity.halfWidth) {
+            const points = 150 * this.combo
+            this.bonusScore += points
+            this.setMessage(`飞跃低栏  +${points}`)
+            this.callbacks.onSound?.('gate')
+          }
+        }
+        continue
+      }
       if (entity.role !== 'obstacle') continue
       if (!entity.passed && Math.abs(dz) < entity.halfDepth + 0.72 && dx < entity.halfWidth + 0.42 && this.rider.air < entity.height + 0.12) {
         entity.passed = true
@@ -608,7 +723,20 @@ export class LumiWorld {
 
   update(dt: number) {
     this.elapsed += dt
-    if (this.state === 'playing') this.updateCourse(dt)
+    if (this.state === 'countdown') {
+      const previousCount = Math.ceil(this.countdownTime)
+      this.countdownTime = Math.max(0, this.countdownTime - dt)
+      if (Math.ceil(this.countdownTime) !== previousCount) this.emitHud(true)
+      if (this.countdownTime === 0) {
+        this.state = 'playing'
+        this.rider.speed = 10
+        this.lastPlayerZ = this.rider.z
+        this.input.clearActions()
+        this.setMessage(this.mode === 'challenge' ? '循光出发 · 75 秒挑战' : '循光出发 · 无尽雪境')
+        this.emitState()
+        this.emitHud(true)
+      }
+    } else if (this.state === 'playing') this.updateCourse(dt)
     else if (this.state === 'gameover') this.rider.updateCrash(dt)
     if (this.state !== 'paused') {
       this.particles.update(dt * (this.reducedMotion ? 0.45 : 1), this.rider.x, this.rider.groundY + 3, this.rider.z, this.config.kind === 'canyon' ? 1.2 : 0.2)
@@ -616,6 +744,7 @@ export class LumiWorld {
       this.updateSun()
       this.terrain.update(this.rider.z)
       this.guides.update(this.rider.z)
+      this.fences.update(this.rider.z)
       this.skyRoot.position.set(this.rider.x, this.rider.groundY, this.rider.z)
     }
     this.hudTimer -= dt
@@ -624,10 +753,29 @@ export class LumiWorld {
 
   private updateCamera(dt: number, immediate = false) {
     if (this.state === 'menu') {
+      this.rider.root.visible = true
       const sway = this.reducedMotion ? 0 : Math.sin(this.elapsed * 0.12) * 0.55
-      this.desiredCamera.set(this.rider.x + 10 + sway, this.rider.groundY + 5.7, 13)
-      this.lookTarget.set(this.rider.x - 2.8, this.rider.groundY + 1.0, -10)
+      this.desiredCamera.set(this.rider.x + 11.5 + sway, this.rider.groundY + 6.6, this.rider.z + 19)
+      const panoramaGround = this.heightAt(this.desiredCamera.x, this.desiredCamera.z)
+      this.desiredCamera.y = Math.max(this.desiredCamera.y, panoramaGround + 4.2)
+      this.lookTarget.set(this.rider.x - 2.8, this.rider.groundY + 1.0, this.rider.z - 23)
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, this.config.camera.fov + 4, 5, dt)
+      this.camera.updateProjectionMatrix()
+    } else if (this.cameraView === 'first') {
+      this.rider.root.visible = false
+      const speedRatio = clamp(this.rider.speed / 34, 0, 1)
+      this.desiredCamera.set(this.rider.x, this.rider.groundY + 1.55 + this.rider.air, this.rider.z - 0.08)
+      const aheadZ = this.rider.z - 24
+      this.lookTarget.set(
+        THREE.MathUtils.lerp(this.rider.x, this.pathCenter(aheadZ), 0.32) + this.rider.steer * 2.2,
+        this.heightAt(this.rider.x, aheadZ) + 1.25,
+        aheadZ,
+      )
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 72 + speedRatio * 4, 6, dt)
+      this.camera.updateProjectionMatrix()
+      immediate = true
     } else {
+      this.rider.root.visible = true
       const speedRatio = clamp(this.rider.speed / 34, 0, 1)
       const distance = this.config.camera.distance * (0.88 + speedRatio * 0.16)
       this.desiredCamera.set(this.rider.x - this.rider.steer * 0.75, this.rider.groundY + this.config.camera.height * 0.82 + this.rider.air * 0.22, this.rider.z + distance)
@@ -659,11 +807,11 @@ export class LumiWorld {
       this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, this.desiredCamera.y, 5, dt)
       this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, this.desiredCamera.z, 7, dt)
     }
-    if (this.shake > 0.001) {
+    if (this.shake > 0.001 && this.cameraView === 'third') {
       this.camera.position.x += Math.sin(this.elapsed * 91) * this.shake
       this.camera.position.y += Math.cos(this.elapsed * 73) * this.shake * 0.5
-      this.shake = THREE.MathUtils.damp(this.shake, 0, 8, dt)
     }
+    if (this.shake > 0.001) this.shake = THREE.MathUtils.damp(this.shake, 0, 8, dt)
     this.camera.lookAt(this.lookTarget)
   }
 
@@ -698,6 +846,7 @@ export class LumiWorld {
       speed: this.rider.speed * 3.6, timeLeft: this.timeLeft, combo: this.combo,
       message: this.message, gates: this.gates, progress: Math.min(1, this.rider.distance / CHALLENGE_DISTANCE),
       bestDistance: this.bestDistance, reason: this.reason, newBest: this.newBest,
+      countdown: Math.max(0, Math.ceil(this.countdownTime)), cameraView: this.cameraView,
     })
   }
 
@@ -716,9 +865,22 @@ export class LumiWorld {
   }
   setTouch(control: TouchControl, active: boolean) { this.input.setVirtual(control, active) }
   touchJump() { this.input.jump() }
+  setCameraView(view: CameraView) {
+    this.cameraView = view
+    this.updateCamera(1 / 60, true)
+    this.emitHud(true)
+  }
 
   getProbe() {
-    return { x: this.rider.x, y: this.rider.groundY + this.rider.air, z: this.rider.z, air: this.rider.air, speed: this.rider.speed, state: this.state, score: this.score, distance: this.rider.distance }
+    return {
+      x: this.rider.x, y: this.rider.groundY + this.rider.air, z: this.rider.z,
+      air: this.rider.air, speed: this.rider.speed, state: this.state, score: this.score,
+      distance: this.rider.distance, countdown: Math.max(0, Math.ceil(this.countdownTime)),
+      cameraView: this.cameraView, runStartZ: this.runStartZ,
+      inputX: this.input.moveX, inputZ: this.input.moveZ,
+      riderVisible: this.rider.root.visible, riderY: this.rider.root.position.y,
+      cameraX: this.camera.position.x, cameraY: this.camera.position.y, cameraZ: this.camera.position.z,
+    }
   }
 
   getStats() {
@@ -765,12 +927,30 @@ export class LumiWorld {
     return true
   }
 
+  verifyApproachHurdle(jump = false) {
+    if (this.state !== 'playing') return false
+    const hurdle = this.entities.find((entity) => entity.role === 'hurdle' && entity.z < this.rider.z - 5)
+    if (!hurdle) return false
+    this.rider.x = hurdle.x
+    this.rider.z = hurdle.z + 5.5
+    this.rider.groundY = this.heightAt(this.rider.x, this.rider.z)
+    this.rider.air = 0
+    this.rider.verticalSpeed = 0
+    this.rider.speed = 18
+    this.lastPlayerZ = this.rider.z
+    this.input.clearActions()
+    if (jump) this.input.jump()
+    this.rider.root.position.set(this.rider.x, this.rider.groundY + 0.035, this.rider.z)
+    this.updateCamera(1 / 60, true)
+    return { x: hurdle.x, z: hurdle.z }
+  }
+
   verifyWarp(distance: number) {
     if (this.state !== 'playing') return
     const safeDistance = clamp(distance, 0, CHALLENGE_DISTANCE - 2)
     this.clearCourse()
-    this.rider.x = this.pathCenter(-safeDistance)
-    this.rider.z = -safeDistance
+    this.rider.x = this.pathCenter(this.runStartZ - safeDistance)
+    this.rider.z = this.runStartZ - safeDistance
     this.rider.distance = safeDistance
     this.rider.groundY = this.heightAt(this.rider.x, this.rider.z)
     this.rider.air = 0
@@ -779,6 +959,7 @@ export class LumiWorld {
     this.nextDecorZ = this.rider.z + 20
     this.nextLandmarkZ = this.rider.z - 80
     this.terrain.build(this.config, this.rider.z)
+    this.fences.update(this.rider.z, true)
     this.updateCamera(1 / 60, true)
   }
 
@@ -788,9 +969,22 @@ export class LumiWorld {
     this.clearCourse()
     this.terrain.dispose()
     this.guides.dispose()
+    this.fences.dispose()
     this.particles.dispose()
     this.pipeline.dispose()
     this.pmremTarget?.dispose()
+    const geometries = new Set<THREE.BufferGeometry>()
+    const materials = new Set<THREE.Material>()
+    for (const root of this.pools.get('hurdle') ?? []) {
+      const meshes = [...(root.userData.poles ?? []), ...(root.userData.flags ?? [])] as THREE.Mesh[]
+      for (const mesh of meshes) {
+        geometries.add(mesh.geometry)
+        const meshMaterials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+        meshMaterials.forEach((material) => materials.add(material))
+      }
+    }
+    geometries.forEach((geometry) => geometry.dispose())
+    materials.forEach((material) => material.dispose())
     for (const pool of this.pools.values()) pool.length = 0
   }
 }

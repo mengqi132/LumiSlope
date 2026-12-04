@@ -19,6 +19,10 @@ export class TerrainSystem {
   readonly group = new THREE.Group()
   private chunks: TerrainChunk[] = []
   private mountains = new THREE.Group()
+  private groundBase = new THREE.Mesh(
+    new THREE.PlaneGeometry(620, 900),
+    new THREE.MeshStandardMaterial({ color: '#a9c2d1', roughness: 1, metalness: 0 }),
+  )
   private config: SceneConfig
   private snowTexture?: THREE.CanvasTexture
   private trails: THREE.Line[] = []
@@ -28,7 +32,9 @@ export class TerrainSystem {
 
   constructor(private heightAt: (x: number, z: number) => number, config: SceneConfig) {
     this.config = config
-    this.group.add(this.mountains)
+    this.groundBase.name = 'continuous-distant-snow-ground'
+    this.groundBase.receiveShadow = true
+    this.group.add(this.groundBase, this.mountains)
     this.build(config, 0)
   }
 
@@ -42,7 +48,8 @@ export class TerrainSystem {
       for (let x = 0; x < 256; x++) {
         const p = (y * 256 + x) * 4
         const ripple = Math.sin(y * 0.19 + Math.sin(x * 0.055) * 2.2) * 3.2
-        const value = Math.floor(226 + random() * 24 + ripple)
+        const corduroy = Math.sin(x / 256 * Math.PI * 32) * 1.8
+        const value = Math.floor(226 + random() * 24 + ripple + corduroy)
         image.data[p] = value
         image.data[p + 1] = Math.min(255, value + 3)
         image.data[p + 2] = Math.min(255, value + 6)
@@ -67,6 +74,9 @@ export class TerrainSystem {
     this.chunks.length = 0
     this.snowTexture?.dispose()
     this.snowTexture = this.makeSnowTexture()
+    this.groundBase.rotation.x = -Math.PI / 2 - Math.atan(config.terrain.slope)
+    ;(this.groundBase.material as THREE.MeshStandardMaterial).color.set(config.colors.snowShadow)
+    this.groundBase.position.set(0, playerZ * config.terrain.slope - 70, playerZ - 180)
     const start = Math.floor((playerZ + 40) / 120) * 120
     for (let i = 0; i < 6; i++) this.createChunk(start - i * 120)
     this.rebuildMountains()
@@ -74,9 +84,9 @@ export class TerrainSystem {
   }
 
   private createChunk(centerZ: number) {
-    const width = 200
+    const width = 260
     const length = 120
-    const cols = 64
+    const cols = 72
     const rows = 48
     const positions = new Float32Array((cols + 1) * (rows + 1) * 3)
     const colors = new Float32Array(positions.length)
@@ -169,6 +179,8 @@ export class TerrainSystem {
     }
     const segment = Math.floor((playerZ - 130) / 420) * 420
     this.mountains.position.set(0, segment * this.config.terrain.slope, segment)
+    const groundSegment = Math.floor((playerZ + 210) / 420) * 420
+    this.groundBase.position.set(0, groundSegment * this.config.terrain.slope - 70, groundSegment - 180)
   }
 
   private mountainGeometry(radius: number, height: number, seed: number) {
@@ -301,6 +313,8 @@ export class TerrainSystem {
       trail.geometry.dispose()
       if (trail.material instanceof THREE.Material) trail.material.dispose()
     }
+    this.groundBase.geometry.dispose()
+    ;(this.groundBase.material as THREE.Material).dispose()
     this.snowTexture?.dispose()
   }
 }

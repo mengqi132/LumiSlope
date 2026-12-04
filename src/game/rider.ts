@@ -70,8 +70,8 @@ export class Rider {
     let targetSpeed = baseTarget + Math.max(0, input.moveZ) * 7 + input.moveZ * 1.5
     if (e.braking) targetSpeed = 9
     const lateral = Math.abs(this.x - pathCenter)
-    if (lateral > pathWidth * 1.35) {
-      targetSpeed *= 0.68
+    if (lateral > pathWidth * 0.95) {
+      targetSpeed *= 0.9
       e.deepPowder = true
     }
     const acceleration = targetSpeed > this.speed ? 2.8 : e.braking ? 8.5 : 3.5
@@ -79,13 +79,13 @@ export class Rider {
 
     const grounded = this.air <= 0.001
     if (grounded && input.consumeAction('Space')) {
-      this.verticalSpeed = 6.4 + this.speed * 0.035
+      this.verticalSpeed = 9.4 + this.speed * 0.045
       this.air = 0.015
       this.airtime = 0
       e.jumped = true
     }
     if (this.air > 0) {
-      this.verticalSpeed -= 16.8 * dt
+      this.verticalSpeed -= 18.5 * dt
       this.air += this.verticalSpeed * dt
       this.airtime += dt
       this.trick += this.steer * dt * 1.25
@@ -102,10 +102,17 @@ export class Rider {
 
     const lateralSpeed = (6.8 + this.speed * 0.13) * (this.air > 0 ? 0.58 : 1)
     this.x += this.steer * lateralSpeed * dt
-    const limit = pathWidth * 1.7
+    const limit = pathWidth + 1.05
+    const offset = this.x - pathCenter
+    const lateralNow = Math.abs(offset)
+    const steeringInward = Math.abs(input.moveX) > 0.08 && Math.sign(input.moveX) === -Math.sign(offset)
+    if (lateralNow > pathWidth * 0.82 && !steeringInward) {
+      const returnAssist = THREE.MathUtils.smoothstep(lateralNow, pathWidth * 0.82, limit) * 3.2
+      this.x -= Math.sign(offset) * returnAssist * dt
+    }
     if (Math.abs(this.x - pathCenter) > limit) {
       this.x = pathCenter + Math.sign(this.x - pathCenter) * limit
-      this.speed *= 0.985
+      this.steer *= 0.65
     }
     const previousZ = this.z
     this.z -= this.speed * dt
@@ -117,7 +124,7 @@ export class Rider {
 
   launch(power = 1) {
     if (this.air > 0.05 || this.crashed) return false
-    this.verticalSpeed = 7.2 * power + this.speed * 0.04
+    this.verticalSpeed = 9.8 * power + this.speed * 0.045
     this.air = 0.02
     this.airtime = 0
     return true

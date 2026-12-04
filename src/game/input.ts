@@ -7,7 +7,7 @@ const KEYMAP: Record<string, [axis: 'moveX' | 'moveZ', dir: 1 | -1]> = {
 
 export type TouchControl = 'left' | 'right' | 'tuck' | 'brake'
 
-/** Keyboard plus explicit mobile controls. Left is always negative X and right positive X. */
+/** Keyboard, held touch buttons, and direct horizontal/vertical swipe steering. */
 export class Input {
   moveX = 0
   moveZ = 0
@@ -15,6 +15,11 @@ export class Input {
   private held = new Set<string>()
   private virtual = new Set<TouchControl>()
   private unsubscribe: Array<() => void> = []
+  private gesturePointer: number | null = null
+  private gestureStartX = 0
+  private gestureStartY = 0
+  private gestureX = 0
+  private gestureZ = 0
 
   constructor(private target: HTMLElement) {
     const on = <T extends Event>(el: Window | Document | HTMLElement, type: string, fn: (event: T) => void, options?: AddEventListenerOptions) => {
@@ -33,6 +38,28 @@ export class Input {
       this.held.delete(event.code)
       this.recomputeAxes()
     })
+    on<PointerEvent>(target, 'pointerdown', (event) => {
+      if (event.pointerType !== 'touch' || this.gesturePointer !== null) return
+      event.preventDefault()
+      this.gesturePointer = event.pointerId
+      this.gestureStartX = event.clientX
+      this.gestureStartY = event.clientY
+      this.gestureX = this.gestureZ = 0
+      target.setPointerCapture(event.pointerId)
+    })
+    on<PointerEvent>(target, 'pointermove', (event) => {
+      if (event.pointerId !== this.gesturePointer) return
+      event.preventDefault()
+      this.gestureX = Math.max(-1, Math.min(1, (event.clientX - this.gestureStartX) / 72))
+      this.gestureZ = Math.max(-1, Math.min(1, (this.gestureStartY - event.clientY) / 95))
+      this.recomputeAxes()
+    })
+    const endGesture = (event: PointerEvent) => {
+      if (event.pointerId !== this.gesturePointer) return
+      this.resetGesture()
+    }
+    on<PointerEvent>(target, 'pointerup', endGesture)
+    on<PointerEvent>(target, 'pointercancel', endGesture)
     on(window, 'blur', () => this.resetAll())
     on(document, 'visibilitychange', () => { if (document.hidden) this.resetAll() })
     on<TouchEvent>(target, 'touchmove', (event) => event.preventDefault(), { passive: false })
@@ -55,8 +82,8 @@ export class Input {
   clearActions() { this.actions.clear() }
 
   private recomputeAxes() {
-    let x = 0
-    let z = 0
+    let x = this.gestureX
+    let z = this.gestureZ
     for (const code of this.held) {
       const mapping = KEYMAP[code]
       if (!mapping) continue
@@ -71,10 +98,17 @@ export class Input {
     this.moveZ = Math.max(-1, Math.min(1, z))
   }
 
+  private resetGesture() {
+    this.gesturePointer = null
+    this.gestureX = this.gestureZ = 0
+    this.recomputeAxes()
+  }
+
   private resetAll() {
     this.held.clear()
     this.virtual.clear()
     this.actions.clear()
+    this.resetGesture()
     this.recomputeAxes()
   }
 

@@ -306,6 +306,12 @@ button { border: 0; cursor: pointer; }
 .game-controls-hint { position: absolute; left: 3.5vw; bottom: 32px; display: flex; gap: 16px; font-size: 8px; color: rgba(255,255,255,.5); }
 .game-controls-hint span { display: flex; align-items: center; gap: 4px; }
 .game-controls-hint b { min-width: 21px; height: 21px; padding: 0 5px; display: inline-grid; place-items: center; border: 1px solid rgba(255,255,255,.23); border-radius: 4px; background: rgba(10,18,28,.22); font-size: 7px; font-weight: 500; color: rgba(255,255,255,.8); }
+.countdown-layer { position: absolute; inset: 0; z-index: 30; display: flex; flex-direction: column; align-items: center; justify-content: center; pointer-events: none; text-align: center; text-shadow: 0 4px 28px rgba(5,12,20,.35); }
+.countdown-layer > span { font-size: 9px; font-weight: 600; letter-spacing: .45em; color: var(--accent); }
+.countdown-layer > strong { margin: 6px 0 2px; font-size: clamp(92px, 13vw, 168px); font-weight: 180; line-height: 1; font-variant-numeric: tabular-nums; animation: countdown-in .7s var(--ease) both; }
+.countdown-layer > p { margin: 12px 0 0; font-size: 11px; letter-spacing: .16em; color: rgba(255,255,255,.75); }
+@keyframes countdown-in { from { opacity: 0; transform: scale(1.16); } to { opacity: 1; transform: scale(1); } }
+.touch-gesture-hint { display: none; }
 .secondary-button { width: 100%; margin-top: 8px; padding: 12px; display: flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid rgba(255,255,255,.14); border-radius: 7px; background: rgba(255,255,255,.05); font-size: 10px; }
 .secondary-button:hover { background: rgba(255,255,255,.1); }
 .result-layer { position: absolute; inset: 0; z-index: 50; display: grid; place-items: center; background: rgba(7,12,21,.42); backdrop-filter: blur(13px); }
@@ -325,6 +331,7 @@ button { border: 0; cursor: pointer; }
 
 @media (pointer: coarse), (max-width: 900px) {
   .game-controls-hint { display: none; }
+  .touch-gesture-hint { position: absolute; left: 50%; bottom: 84px; display: block; transform: translateX(-50%); white-space: nowrap; font-size: 8px; letter-spacing: .06em; color: rgba(255,255,255,.64); text-shadow: 0 1px 8px rgba(0,0,0,.35); }
   .touch-controls { position: absolute; inset: 0; display: block; pointer-events: none; }
   .touch-steer, .touch-actions { position: absolute; bottom: 20px; display: flex; gap: 10px; pointer-events: auto; }
   .touch-steer { left: 20px; }

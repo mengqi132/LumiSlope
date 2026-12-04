@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
-import { ArrowLeft, ArrowRight, ArrowUpRight, Check, ChevronDown, ChevronsUp, Github, Info, Keyboard, Maximize2, MountainSnow, Music2, Pause, Play, RotateCcw, Settings2, Smartphone, Snowflake, Sparkles, Timer, Volume2, VolumeX, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, ArrowUpRight, Check, ChevronDown, ChevronsUp, Github, Info, Keyboard, Maximize2, MountainSnow, Music2, Pause, Play, RotateCcw, Settings2, Smartphone, Snowflake, Sparkles, SwitchCamera, Timer, Volume2, VolumeX, X } from 'lucide-react'
 import { gameControls, startGame, stopGame } from '@/game/boot'
 import { MODES, SCENES, type GameMode, type Quality, type SceneConfig } from '@/game/scenes'
 import type { HudSnapshot, WorldState } from '@/game/environment'
@@ -8,6 +8,7 @@ import { storage } from '@/game/storage'
 const EMPTY_HUD: HudSnapshot = {
   state: 'menu', score: 0, distance: 0, speed: 0, timeLeft: 75, combo: 1,
   message: '', gates: 0, progress: 0, bestDistance: 0, reason: '', newBest: false,
+  countdown: 0, cameraView: 'third',
 }
 
 type Modal = 'settings' | 'about' | null
@@ -126,7 +127,7 @@ export default function Home() {
   }
 
   const togglePause = () => {
-    if (viewState === 'playing') {
+    if (viewState === 'playing' || viewState === 'countdown') {
       gameControls.setPaused(true)
       gameControls.uiSound('back')
     } else if (viewState === 'paused') {
@@ -135,8 +136,14 @@ export default function Home() {
     }
   }
 
+  const toggleCamera = () => {
+    if (!['countdown', 'playing', 'paused'].includes(viewState)) return
+    gameControls.setCameraView(hud.cameraView === 'third' ? 'first' : 'third')
+    gameControls.uiSound('select')
+  }
+
   const openSettings = () => {
-    if (viewState === 'playing') gameControls.setPaused(true)
+    if (viewState === 'playing' || viewState === 'countdown') gameControls.setPaused(true)
     setModal('settings')
   }
 
@@ -149,13 +156,18 @@ export default function Home() {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.code === 'KeyM') { event.preventDefault(); toggleMute(); return }
+      if (event.code === 'KeyC' && !event.repeat) {
+        event.preventDefault()
+        if (!modal) toggleCamera()
+        return
+      }
       if (event.code === 'Escape') {
         event.preventDefault()
         if (modal) setModal(null)
         else togglePause()
         return
       }
-      if (event.code === 'Space' && !event.repeat && viewState !== 'playing') {
+      if (event.code === 'Space' && !event.repeat && viewState !== 'playing' && viewState !== 'countdown') {
         const target = event.target as HTMLElement | null
         if (target?.matches('input, textarea, select')) return
         event.preventDefault()
@@ -167,11 +179,11 @@ export default function Home() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [viewState, modal, ready, mode])
+  }, [viewState, modal, ready, mode, hud.cameraView])
 
   useEffect(() => {
     const query = window.matchMedia('(orientation: portrait) and (max-width: 900px)')
-    const onOrientation = () => { if (query.matches && viewState === 'playing') gameControls.setPaused(true) }
+    const onOrientation = () => { if (query.matches && (viewState === 'playing' || viewState === 'countdown')) gameControls.setPaused(true) }
     query.addEventListener('change', onOrientation)
     return () => query.removeEventListener('change', onOrientation)
   }, [viewState])
@@ -189,7 +201,7 @@ export default function Home() {
   })
 
   return (
-    <div id="game-root" className={inGame ? 'is-playing' : ''} style={rootStyle} data-scene={scene.kind} data-state={viewState}>
+    <div id="game-root" className={inGame ? 'is-playing' : ''} style={rootStyle} data-scene={scene.kind} data-state={viewState} data-camera={hud.cameraView}>
       <canvas id="game-canvas" ref={canvasRef} aria-label={`${scene.name}三维滑雪世界`} />
       <div className="cinematic-shade" />
       <div className="film-grain" />
@@ -203,9 +215,10 @@ export default function Home() {
         {inGame && <div className="live-location"><span /> {scene.index} · {scene.name}<small>{MODES[mode].english}</small></div>}
         <nav className="top-actions" aria-label="全局控制">
           <button className="icon-button" onClick={toggleMute} title={muted ? '开启声音（M）' : '静音（M）'} aria-label={muted ? '开启声音' : '静音'}>{muted ? <VolumeX size={18} /> : <Volume2 size={18} />}</button>
+          {['countdown', 'playing', 'paused'].includes(viewState) && <button data-testid="camera-button" className="icon-button" onClick={toggleCamera} title={`${hud.cameraView === 'third' ? '切换第一人称' : '切换第三人称'}（C）`} aria-label={hud.cameraView === 'third' ? '切换到第一人称' : '切换到第三人称'}><SwitchCamera size={18} /></button>}
           <button className="icon-button" onClick={openSettings} title="画面与声音设置" aria-label="设置"><Settings2 size={18} /></button>
           <button className="icon-button desktop-only" onClick={toggleFullscreen} title="全屏" aria-label="全屏"><Maximize2 size={17} /></button>
-          {viewState === 'playing' && <button data-testid="pause-button" className="icon-button emphasized" onClick={togglePause} title="暂停（Esc）" aria-label="暂停"><Pause size={18} /></button>}
+          {(viewState === 'playing' || viewState === 'countdown') && <button data-testid="pause-button" className="icon-button emphasized" onClick={togglePause} title="暂停（Esc）" aria-label="暂停"><Pause size={18} /></button>}
         </nav>
       </header>
 
@@ -220,7 +233,7 @@ export default function Home() {
               {(Object.keys(MODES) as GameMode[]).map((key) => <button key={key} className={mode === key ? 'active' : ''} onClick={() => selectMode(key)} aria-pressed={mode === key}><span>{MODES[key].name}</span><small>{MODES[key].english}</small></button>)}
             </div>
             <div className="start-row"><button data-testid="start-button" className="start-button" onClick={enterGame} disabled={!ready}><span><small>{mode === 'challenge' ? '1200 M · 75 SEC' : 'ENDLESS · LOCAL BEST'} </small>开始滑行</span><ArrowUpRight size={23} /></button><button className="about-button" onClick={() => setModal('about')} aria-label="关于游戏"><Info size={19} /></button></div>
-            <p className="control-note"><Keyboard size={13} /> A D 换刃 · W 加速 · S 刹车 · SPACE 跳跃</p>
+            <p className="control-note"><Keyboard size={13} /> A D 换刃 · W 加速 · S 刹车 · SPACE 跳跃 · C 切换视角</p>
           </section>
           <section className="scene-dock" aria-label="选择雪道">
             <div className="dock-heading"><span>选择雪道</span><small>SELECT YOUR SLOPE</small><b>{scene.index} / 06</b></div>
@@ -236,7 +249,8 @@ export default function Home() {
           {mode === 'challenge' && <section className="challenge-panel"><div><Timer size={15} /><span>{Math.ceil(hud.timeLeft)}</span><small>SEC</small></div><div className="challenge-track"><i style={{ width: `${hud.progress * 100}%` }} /></div><p>{Math.floor(hud.distance)} / 1200 m · {hud.gates} GATES</p></section>}
           <section className="speed-panel"><strong>{Math.round(hud.speed)}</strong><span>km/h</span><div className="speed-lines"><i /><i /><i /></div></section>
           {hud.message && <div className="action-message" key={hud.message}><Sparkles size={15} />{hud.message}</div>}
-          {viewState === 'playing' && <div className="game-controls-hint"><span><b>A</b><b>D</b> 换刃</span><span><b>W</b> 收板加速</span><span><b>S</b> 刹车</span><span><b>SPACE</b> 起跳</span></div>}
+          {viewState === 'playing' && <div className="game-controls-hint"><span><b>A</b><b>D</b> 换刃</span><span><b>W</b> 加速</span><span><b>S</b> 刹车</span><span><b>SPACE</b> 起跳</span><span><b>C</b> 视角</span></div>}
+          {viewState === 'playing' && <div className="touch-gesture-hint">在雪面左右滑动换刃 · 上滑加速 · 下滑刹车</div>}
           {viewState === 'playing' && <div className="touch-controls">
             <div className="touch-steer"><button {...touchProps('left')} aria-label="向左换刃"><ArrowLeft /></button><button {...touchProps('right')} aria-label="向右换刃"><ArrowRight /></button></div>
             <div className="touch-actions"><button className="touch-brake" {...touchProps('brake')} aria-label="刹车"><ChevronDown /><small>刹车</small></button><button className="touch-jump" onPointerDown={(event) => { event.preventDefault(); gameControls.touchJump() }} aria-label="跳跃"><ChevronsUp /><small>起跳</small></button></div>
@@ -244,11 +258,13 @@ export default function Home() {
         </main>
       )}
 
+      {viewState === 'countdown' && <div className="countdown-layer" role="status" aria-label={`倒计时 ${hud.countdown}`}><span>GET READY</span><strong data-testid="countdown-value" key={hud.countdown}>{hud.countdown}</strong><p>观察雪道 · 准备换刃</p></div>}
+
       {viewState === 'paused' && <section className="pause-layer" role="dialog" aria-modal="true" aria-label="暂停菜单"><div className="pause-card"><div className="eyebrow"><span>{scene.index}</span> TAKE A BREATH</div><Snowflake size={30} strokeWidth={1.2} /><h2>雪落无声</h2><p>滑行已暂停，风会在这里等你。</p><button data-testid="resume-button" className="start-button compact" onClick={togglePause}><span>继续滑行</span><Play size={19} /></button><button className="secondary-button" onClick={restart}><RotateCcw size={15} />重新开始</button><button className="text-button" onClick={returnToMenu}><ArrowLeft size={15} />返回封面</button></div></section>}
 
       {(viewState === 'gameover' || viewState === 'victory') && <section className={`result-layer ${viewState}`} role="dialog" aria-modal="true" aria-label={viewState === 'victory' ? '挑战完成' : '滑行结束'}><div className="result-card"><div className="eyebrow"><span>{viewState === 'victory' ? 'FINISH' : 'RUN ENDED'}</span>{scene.english}</div><h2 data-testid="result-title">{viewState === 'victory' ? '循光抵达。' : '再听一次风。'}</h2><p>{hud.reason}</p>{hud.newBest && <div className="new-record"><Sparkles size={14} /> NEW PERSONAL BEST</div>}<div className="result-stats"><div><strong>{Math.floor(hud.distance)}</strong><span>距离 / m</span></div><div><strong>{Math.round(hud.score).toLocaleString('zh-CN')}</strong><span>得分</span></div><div><strong>{hud.gates}</strong><span>穿门</span></div></div><button data-testid="restart-button" className="start-button compact" onClick={restart}><span>再滑一次</span><RotateCcw size={18} /></button><button className="text-button" onClick={returnToMenu}><ArrowLeft size={15} />更换雪道</button></div></section>}
 
-      {modal && <section className="modal-layer" role="dialog" aria-modal="true" aria-label={modal === 'settings' ? '设置' : '关于'} onClick={() => setModal(null)}><div className="modal-card" onClick={(event) => event.stopPropagation()}><button className="modal-close icon-button" onClick={() => setModal(null)} aria-label="关闭"><X size={19} /></button>{modal === 'settings' ? <><div className="eyebrow"><span>01</span> PERSONALISE YOUR RIDE</div><h2>画面与声音</h2><div className="setting-row"><div><b>渲染质量</b><small>精细档启用环境光遮蔽；自动档动态调整分辨率</small></div><div className="quality-switch">{(['auto', 'high', 'low'] as Quality[]).map((item) => <button key={item} className={quality === item ? 'active' : ''} onClick={() => setQuality(item)}>{item === 'auto' ? '自动' : item === 'high' ? '精细' : '流畅'}</button>)}</div></div><div className="setting-row"><div><b>生成配乐</b><small>六场景独立音阶、风声与滑行反馈</small></div><button className={`sound-toggle ${muted ? '' : 'active'}`} onClick={toggleMute}>{muted ? <VolumeX size={18} /> : <Music2 size={18} />}{muted ? '已静音' : '播放中'}</button></div><div className="setting-row volume-row"><div><b>音乐音量</b><small>{Math.round(volume * 100)}%</small></div><input aria-label="音乐音量" type="range" min="0" max="1" step="0.01" value={volume} onChange={(event) => setVolume(Number(event.target.value))} /></div><div className="setting-row"><div><b>减少动态效果</b><small>减弱镜头震动与落雪速度</small></div><button className={`switch ${reducedMotion ? 'active' : ''}`} role="switch" aria-label="减少动态效果" aria-checked={reducedMotion} onClick={() => setReducedMotion(!reducedMotion)}><span /></button></div><div className="setting-row"><div><b>环境飘雪</b><small>关闭可进一步减少绘制开销</small></div><button className={`switch ${snowEnabled ? 'active' : ''}`} role="switch" aria-label="环境飘雪" aria-checked={snowEnabled} onClick={() => setSnowEnabled(!snowEnabled)}><span /></button></div></> : <><div className="eyebrow"><span>1.0</span> A COMPLETE RIDE</div><h2>循光而下。</h2><p className="about-lead">《雪境流光》是一款可无尽滑行、亦可挑战终点的第三人称 3D 单板游戏。十二项 Tripo／Blender 模型构成六个光影各异的世界。</p><div className="about-grid"><div><MountainSnow size={20} /><b>六个实时雪境</b><span>连续地形、真实模型与场景地标</span></div><div><Sparkles size={20} /><b>动作与路线</b><span>换刃、收板、刹车、跳台与近失误</span></div><div><Music2 size={20} /><b>原创生成声音</b><span>配乐、风声与动作音效实时合成</span></div><div><Smartphone size={20} /><b>双端触控</b><span>电脑键盘与手机横屏虚拟按键</span></div></div><p className="about-disclaimer">最佳里程仅保存在当前浏览器 localStorage，不会跨设备同步；清除浏览器数据会一并清除纪录。角色为静态模型，动作由程序化姿态与镜头反馈实现。</p><a className="repo-link" href="https://github.com/mengqi132/LumiSlope" target="_blank" rel="noreferrer"><Github size={17} /> mengqi132 / LumiSlope <ArrowUpRight size={16} /></a></>}</div></section>}
+      {modal && <section className="modal-layer" role="dialog" aria-modal="true" aria-label={modal === 'settings' ? '设置' : '关于'} onClick={() => setModal(null)}><div className="modal-card" onClick={(event) => event.stopPropagation()}><button className="modal-close icon-button" onClick={() => setModal(null)} aria-label="关闭"><X size={19} /></button>{modal === 'settings' ? <><div className="eyebrow"><span>01</span> PERSONALISE YOUR RIDE</div><h2>画面与声音</h2><div className="setting-row"><div><b>渲染质量</b><small>精细档启用环境光遮蔽；自动档动态调整分辨率</small></div><div className="quality-switch">{(['auto', 'high', 'low'] as Quality[]).map((item) => <button key={item} className={quality === item ? 'active' : ''} onClick={() => setQuality(item)}>{item === 'auto' ? '自动' : item === 'high' ? '精细' : '流畅'}</button>)}</div></div><div className="setting-row"><div><b>生成配乐</b><small>六场景独立音阶、风声与滑行反馈</small></div><button className={`sound-toggle ${muted ? '' : 'active'}`} onClick={toggleMute}>{muted ? <VolumeX size={18} /> : <Music2 size={18} />}{muted ? '已静音' : '播放中'}</button></div><div className="setting-row volume-row"><div><b>音乐音量</b><small>{Math.round(volume * 100)}%</small></div><input aria-label="音乐音量" type="range" min="0" max="1" step="0.01" value={volume} onChange={(event) => setVolume(Number(event.target.value))} /></div><div className="setting-row"><div><b>减少动态效果</b><small>减弱镜头震动与落雪速度</small></div><button className={`switch ${reducedMotion ? 'active' : ''}`} role="switch" aria-label="减少动态效果" aria-checked={reducedMotion} onClick={() => setReducedMotion(!reducedMotion)}><span /></button></div><div className="setting-row"><div><b>环境飘雪</b><small>关闭可进一步减少绘制开销</small></div><button className={`switch ${snowEnabled ? 'active' : ''}`} role="switch" aria-label="环境飘雪" aria-checked={snowEnabled} onClick={() => setSnowEnabled(!snowEnabled)}><span /></button></div></> : <><div className="eyebrow"><span>1.0</span> A COMPLETE RIDE</div><h2>循光而下。</h2><p className="about-lead">《雪境流光》是一款可无尽滑行、亦可挑战终点的支持第一／第三人称的 3D 单板游戏。十二项 Tripo／Blender 模型构成六个光影各异的世界。</p><div className="about-grid"><div><MountainSnow size={20} /><b>六个实时雪境</b><span>连续地形、真实模型与场景地标</span></div><div><Sparkles size={20} /><b>动作与路线</b><span>换刃、收板、刹车、跳台与近失误</span></div><div><Music2 size={20} /><b>原创生成声音</b><span>配乐、风声与动作音效实时合成</span></div><div><Smartphone size={20} /><b>双端触控</b><span>电脑键盘与手机横屏虚拟按键</span></div></div><p className="about-disclaimer">最佳里程仅保存在当前浏览器 localStorage，不会跨设备同步；清除浏览器数据会一并清除纪录。角色为静态模型，动作由程序化姿态与镜头反馈实现。</p><a className="repo-link" href="https://github.com/mengqi132/LumiSlope" target="_blank" rel="noreferrer"><Github size={17} /> mengqi132 / LumiSlope <ArrowUpRight size={16} /></a></>}</div></section>}
 
       <div className={`scene-transition ${switching ? 'active' : ''}`}><span>{scene.english}</span></div>
       {!ready && !error && <div className="loading-layer"><div className="loading-logo"><MountainSnow size={35} strokeWidth={1.2} /><b>LUMISLOPE</b><span>雪境流光</span></div><div className="loading-line"><i style={{ width: `${Math.max(8, progress[0] / progress[1] * 100)}%` }} /></div><small>正在构建雪境 · {progress[0]} / {progress[1]} MODELS</small></div>}

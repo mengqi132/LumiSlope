@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { GameLoop } from './engine'
-import { LumiWorld, type HudSnapshot, type SoundEvent, type WorldState } from './environment'
+import { LumiWorld, type CameraView, type HudSnapshot, type SoundEvent, type WorldState } from './environment'
 import { AudioSystem } from './audio'
 import { AssetLibrary } from './assets'
 import { getScene, type GameMode, type Quality } from './scenes'
@@ -30,6 +30,7 @@ declare global {
       finish: (victory: boolean) => void
       nearestObstacle: () => { x: number; z: number; kind: string } | null
       approachObstacle: () => boolean
+      approachHurdle: (jump?: boolean) => { x: number; z: number } | false
       warp: (distance: number) => void
     }
   }
@@ -101,6 +102,7 @@ export function startGame(canvas: HTMLCanvasElement, callbacks: GameCallbacks = 
         finish: (victory) => world.verifyFinish(victory),
         nearestObstacle: () => world.verifyNearObstacle(),
         approachObstacle: () => world.verifyApproachObstacle(),
+        approachHurdle: (jump) => world.verifyApproachHurdle(jump),
         warp: (distance) => world.verifyWarp(distance),
       }
     }
@@ -155,6 +157,7 @@ export const gameControls = {
   setSnowEnabled(enabled: boolean) { session?.world.setSnowEnabled(enabled) },
   setTouch(control: TouchControl, active: boolean) { session?.world.setTouch(control, active) },
   touchJump() { session?.world.touchJump() },
+  setCameraView(view: CameraView) { session?.world.setCameraView(view) },
   setVolume(volume: number) { session?.audio.setVolume(volume) },
   getVolume() { return session?.audio.getVolume() ?? 0.65 },
   toggleMute() { return session?.audio.toggleMute() ?? false },
