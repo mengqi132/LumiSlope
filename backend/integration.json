@@ -1,0 +1,12 @@
+{
+  "service": "LumiSlope phase 1 backend",
+  "chatId": "1a241fd8-ced2-8c39-8000-095c6921a407",
+  "status": "local-fastapi-ready",
+  "visibility": "not-published",
+  "versionId": null,
+  "deploymentUrl": null,
+  "hostedProvider": "Render + Supabase PostgreSQL",
+  "hostedConfigurationRequired": true,
+  "kimixStatus": "unavailable: LLM generation interrupted; subsequent gateway routes returned 404",
+  "localFallback": "server/app/main.py"
+}

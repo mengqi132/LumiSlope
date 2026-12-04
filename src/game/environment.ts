@@ -10,6 +10,7 @@ import { RenderPipeline } from './rendering'
 import { RouteGuides } from './guides'
 import { CourseFences } from './fences'
 import { storage } from './storage'
+import { createRandomRunSetup, type RunConfig, type RunResult, type RunSetup } from './runs'
 
 export type WorldState = 'menu' | 'countdown' | 'playing' | 'paused' | 'gameover' | 'victory'
 export type CameraView = 'first' | 'third'
@@ -51,6 +52,8 @@ interface WorldCallbacks {
   onState?: (state: WorldState) => void
   onHud?: (snapshot: HudSnapshot) => void
   onSound?: (sound: SoundEvent) => void
+  onRunStart?: (config: RunConfig) => void
+  onRunFinish?: (config: RunConfig, result: RunResult) => void
 }
 
 const CHALLENGE_DISTANCE = 1200
@@ -109,6 +112,10 @@ export class LumiWorld {
   private resumeState: 'playing' | 'countdown' = 'playing'
   private runStartZ = 0
   private runSerial = 0
+  private runElapsed = 0
+  private runConfig: RunConfig | null = null
+  private cloudBest = 0
+  private readonly verificationMode = new URLSearchParams(location.search).get('verify') === '1'
   private cameraView: CameraView = 'third'
   private message = ''
   private messageTime = 0
@@ -341,7 +348,7 @@ export class LumiWorld {
     this.emitHud(true)
   }
 
-  start(mode: GameMode) {
+  start(mode: GameMode, setup: RunSetup | null = null) {
     this.mode = mode
     this.state = 'countdown'
     this.countdownTime = 3
@@ -354,16 +361,23 @@ export class LumiWorld {
     this.message = ''
     this.messageTime = 0
     this.newBest = false
+    this.runElapsed = 0
     this.bestDistance = this.readBest()
     this.clearCourse()
-    const randomValues = new Uint32Array(2)
-    crypto.getRandomValues(randomValues)
-    this.runStartZ = -(randomValues[0] % 181)
-    this.seedGeneration(this.runStartZ, randomValues[1] ^ (++this.runSerial * 0x9e3779b9))
-    const startX = this.pathCenter(this.runStartZ) + (this.random() - 0.5) * this.config.terrain.pathWidth * 0.44
+    const nextSetup = setup ?? createRandomRunSetup(++this.runSerial)
+    this.runStartZ = nextSetup.startZ
+    this.seedGeneration(this.runStartZ, nextSetup.seed)
+    const startX = this.pathCenter(this.runStartZ) + nextSetup.startLane * this.config.terrain.pathWidth
     this.rider.reset(startX, this.runStartZ)
     this.rider.speed = 0
     this.lastPlayerZ = this.runStartZ
+    this.runConfig = {
+      ...nextSetup,
+      clientRunId: crypto.randomUUID(),
+      sceneId: this.config.id,
+      mode,
+      startedAt: new Date().toISOString(),
+    }
     this.terrain.build(this.config, this.runStartZ)
     this.fences.update(this.runStartZ, true)
     while (this.nextCourseZ > this.runStartZ - 330) this.generateCourse()
@@ -375,6 +389,7 @@ export class LumiWorld {
     this.updateCamera(1 / 60, true)
     this.emitState()
     this.emitHud(true)
+    if (!this.verificationMode && this.runConfig) this.callbacks.onRunStart?.(this.runConfig)
   }
 
   returnToMenu() { this.resetMenu() }
@@ -595,6 +610,7 @@ export class LumiWorld {
   }
 
   private updateCourse(dt: number) {
+    this.runElapsed += dt
     while (this.nextCourseZ > this.rider.z - 320) this.generateCourse()
     while (this.nextDecorZ > this.rider.z - 320) this.generateDecor()
     while (this.nextLandmarkZ > this.rider.z - 320) this.generateLandmark()
@@ -711,14 +727,25 @@ export class LumiWorld {
     if (this.state !== 'playing') return
     this.state = state
     this.reason = reason
+    this.score = Math.floor(this.rider.distance * 10 + this.bonusScore)
     const distance = Math.floor(this.rider.distance)
     const key = `lumi.best.${this.config.id}.${this.mode}`
-    const previous = storage.get<number>(key, 0)
+    const previous = this.readBest()
     this.newBest = distance > previous
     if (this.newBest) storage.set(key, distance)
     this.bestDistance = Math.max(previous, distance)
     this.emitState()
     this.emitHud(true)
+    if (!this.verificationMode && this.runConfig) {
+      this.callbacks.onRunFinish?.(this.runConfig, {
+        finishedAt: new Date().toISOString(),
+        durationMs: Math.max(1, Math.round(this.runElapsed * 1000)),
+        distance: this.rider.distance,
+        score: this.score,
+        gates: this.gates,
+        result: state,
+      })
+    }
   }
 
   update(dt: number) {
@@ -833,7 +860,14 @@ export class LumiWorld {
   }
 
   private readBest() {
-    return storage.get<number>(`lumi.best.${this.config.id}.${this.mode}`, 0)
+    const localBest = storage.get<number>(`lumi.best.${this.config.id}.${this.mode}`, 0)
+    return Math.max(localBest, this.cloudBest)
+  }
+
+  setCloudBest(distance: number) {
+    this.cloudBest = Number.isFinite(distance) ? Math.max(0, distance) : 0
+    this.bestDistance = this.readBest()
+    this.emitHud(true)
   }
 
   private emitState() { this.callbacks.onState?.(this.state) }
@@ -877,6 +911,10 @@ export class LumiWorld {
       air: this.rider.air, speed: this.rider.speed, state: this.state, score: this.score,
       distance: this.rider.distance, countdown: Math.max(0, Math.ceil(this.countdownTime)),
       cameraView: this.cameraView, runStartZ: this.runStartZ,
+      clientRunId: this.runConfig?.clientRunId ?? null,
+      challengeId: this.runConfig?.challengeId ?? null,
+      seed: this.runConfig?.seed ?? null,
+      durationMs: Math.round(this.runElapsed * 1000),
       inputX: this.input.moveX, inputZ: this.input.moveZ,
       riderVisible: this.rider.root.visible, riderY: this.rider.root.position.y,
       cameraX: this.camera.position.x, cameraY: this.camera.position.y, cameraZ: this.camera.position.z,

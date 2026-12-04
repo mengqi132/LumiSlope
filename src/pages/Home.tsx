@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
-import { ArrowLeft, ArrowRight, ArrowUpRight, Check, ChevronDown, ChevronsUp, Github, Info, Keyboard, Maximize2, MountainSnow, Music2, Pause, Play, RotateCcw, Settings2, Smartphone, Snowflake, Sparkles, SwitchCamera, Timer, Volume2, VolumeX, X } from 'lucide-react'
+import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
+import { ArrowLeft, ArrowRight, ArrowUpRight, Check, ChevronDown, ChevronsUp, Github, Info, Keyboard, LoaderCircle, Maximize2, MountainSnow, Music2, Pause, Play, RotateCcw, Settings2, Smartphone, Snowflake, Sparkles, SwitchCamera, Timer, Trophy, Volume2, VolumeX, X } from 'lucide-react'
 import { gameControls, startGame, stopGame } from '@/game/boot'
 import { MODES, SCENES, type GameMode, type Quality, type SceneConfig } from '@/game/scenes'
 import type { HudSnapshot, WorldState } from '@/game/environment'
 import { storage } from '@/game/storage'
+import { onlineService, type Challenge, type RunSubmission } from '@/game/online'
+import { ChallengeSelector, LeaderboardDialog, OnlineBadge } from './OnlinePanels'
 
 const EMPTY_HUD: HudSnapshot = {
   state: 'menu', score: 0, distance: 0, speed: 0, timeLeft: 75, combo: 1,
@@ -11,7 +13,7 @@ const EMPTY_HUD: HudSnapshot = {
   countdown: 0, cameraView: 'third',
 }
 
-type Modal = 'settings' | 'about' | null
+type Modal = 'settings' | 'about' | 'leaderboard' | null
 
 function validSceneIndex(value: number) {
   return Number.isInteger(value) && value >= 0 && value < SCENES.length ? value : 0
@@ -56,8 +58,20 @@ export default function Home() {
   const [snowEnabled, setSnowEnabled] = useState(() => storage.get('lumi.snow', true))
   const [modal, setModal] = useState<Modal>(null)
   const [switching, setSwitching] = useState(false)
+  const [activeChallenge, setActiveChallenge] = useState<Challenge | null>(null)
+  const [challengeNotice, setChallengeNotice] = useState('')
+  const [submission, setSubmission] = useState<RunSubmission | null>(null)
+  const [submitting, setSubmitting] = useState(false)
+  const online = useSyncExternalStore(onlineService.subscribe, onlineService.getSnapshot, onlineService.getSnapshot)
   const scene = SCENES[sceneIndex]
   const inGame = viewState !== 'menu'
+
+  useEffect(() => {
+    void onlineService.initialize()
+    const reconnect = () => { void onlineService.refresh() }
+    window.addEventListener('online', reconnect)
+    return () => window.removeEventListener('online', reconnect)
+  }, [])
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -76,6 +90,21 @@ export default function Home() {
       onProgress: (loaded, total) => setProgress([loaded, total]),
       onState: setViewState,
       onHud: setHud,
+      onRunStart: (config) => {
+        setSubmission(null)
+        setSubmitting(false)
+        onlineService.startRun(config)
+      },
+      onRunFinish: (config, result) => {
+        setSubmitting(true)
+        void onlineService.finishRun(config, result)
+          .then(setSubmission)
+          .catch(() => setSubmission({
+            accepted: true, pending: true, ranked: false, rank: null, personalBest: false,
+            verification: 'offline', message: '本机纪录已保存 · 云端将在下次连接时重试',
+          }))
+          .finally(() => setSubmitting(false))
+      },
     })
     return () => {
       window.clearTimeout(switchTimer.current)
@@ -87,9 +116,19 @@ export default function Home() {
   useEffect(() => { gameControls.setReducedMotion(reducedMotion); storage.set('lumi.reducedMotion', reducedMotion) }, [reducedMotion])
   useEffect(() => { gameControls.setSnowEnabled(snowEnabled); storage.set('lumi.snow', snowEnabled) }, [snowEnabled])
   useEffect(() => { gameControls.setVolume(volume) }, [volume])
+  useEffect(() => {
+    const record = onlineService.getRecord(scene.id, mode)
+    gameControls.setCloudBest(record?.bestDistance ?? 0)
+  }, [ready, scene.id, mode, online.profile])
+
+  const clearChallenge = () => {
+    setActiveChallenge(null)
+    setChallengeNotice('')
+  }
 
   const selectScene = (index: number) => {
     const next = (index + SCENES.length) % SCENES.length
+    clearChallenge()
     if (next === sceneIndex) return
     setSwitching(true)
     setSceneIndex(next)
@@ -101,16 +140,42 @@ export default function Home() {
   }
 
   const selectMode = (next: GameMode) => {
+    clearChallenge()
     setMode(next)
     storage.set('lumi.mode', next)
     gameControls.setMode(next)
     gameControls.uiSound('select')
   }
 
+  const selectChallenge = (challenge: Challenge) => {
+    const index = SCENES.findIndex((item) => item.id === challenge.sceneId)
+    if (index < 0) return
+    setSwitching(index !== sceneIndex)
+    setSceneIndex(index)
+    setMode('challenge')
+    setActiveChallenge(challenge)
+    setChallengeNotice('已锁定相同起点与障碍序列 · 重开仍为此同图')
+    storage.set('lumi.scene', index)
+    storage.set('lumi.mode', 'challenge')
+    gameControls.setScene(index)
+    gameControls.setMode('challenge')
+    gameControls.uiSound('select')
+    window.clearTimeout(switchTimer.current)
+    switchTimer.current = window.setTimeout(() => setSwitching(false), 360)
+  }
+
   const enterGame = () => {
     if (!ready) return
+    const setup = activeChallenge ? {
+      seed: activeChallenge.seed,
+      startZ: activeChallenge.startZ,
+      startLane: activeChallenge.startLane,
+      challengeId: activeChallenge.id,
+      physicsVersion: activeChallenge.physicsVersion,
+    } : null
+    setSubmission(null)
     gameControls.startAudio()
-    gameControls.start(mode)
+    gameControls.start(mode, setup)
     gameControls.uiSound('start')
   }
 
@@ -118,9 +183,12 @@ export default function Home() {
     gameControls.returnToMenu()
     gameControls.uiSound('back')
     setModal(null)
+    setSubmission(null)
+    void onlineService.refresh()
   }
 
   const restart = () => {
+    setSubmission(null)
     gameControls.startAudio()
     gameControls.restart()
     gameControls.uiSound('start')
@@ -179,7 +247,7 @@ export default function Home() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [viewState, modal, ready, mode, hud.cameraView])
+  }, [viewState, modal, ready, mode, hud.cameraView, activeChallenge])
 
   useEffect(() => {
     const query = window.matchMedia('(orientation: portrait) and (max-width: 900px)')
@@ -214,6 +282,7 @@ export default function Home() {
         {!inGame && <div className="edition"><span /> SIX FIELDS OF LIGHT <em>WORLD TOUR</em></div>}
         {inGame && <div className="live-location"><span /> {scene.index} · {scene.name}<small>{MODES[mode].english}</small></div>}
         <nav className="top-actions" aria-label="全局控制">
+          {!inGame && <OnlineBadge online={online} onOpen={() => setModal('leaderboard')} />}
           <button className="icon-button" onClick={toggleMute} title={muted ? '开启声音（M）' : '静音（M）'} aria-label={muted ? '开启声音' : '静音'}>{muted ? <VolumeX size={18} /> : <Volume2 size={18} />}</button>
           {['countdown', 'playing', 'paused'].includes(viewState) && <button data-testid="camera-button" className="icon-button" onClick={toggleCamera} title={`${hud.cameraView === 'third' ? '切换第一人称' : '切换第三人称'}（C）`} aria-label={hud.cameraView === 'third' ? '切换到第一人称' : '切换到第三人称'}><SwitchCamera size={18} /></button>}
           <button className="icon-button" onClick={openSettings} title="画面与声音设置" aria-label="设置"><Settings2 size={18} /></button>
@@ -232,9 +301,10 @@ export default function Home() {
             <div className="mode-switch" aria-label="游戏模式">
               {(Object.keys(MODES) as GameMode[]).map((key) => <button key={key} className={mode === key ? 'active' : ''} onClick={() => selectMode(key)} aria-pressed={mode === key}><span>{MODES[key].name}</span><small>{MODES[key].english}</small></button>)}
             </div>
-            <div className="start-row"><button data-testid="start-button" className="start-button" onClick={enterGame} disabled={!ready}><span><small>{mode === 'challenge' ? '1200 M · 75 SEC' : 'ENDLESS · LOCAL BEST'} </small>开始滑行</span><ArrowUpRight size={23} /></button><button className="about-button" onClick={() => setModal('about')} aria-label="关于游戏"><Info size={19} /></button></div>
+            <div className="start-row"><button data-testid="start-button" className="start-button" onClick={enterGame} disabled={!ready}><span><small>{activeChallenge ? activeChallenge.title : mode === 'challenge' ? '1200 M · 75 SEC' : 'ENDLESS · LOCAL BEST'} </small>开始滑行</span><ArrowUpRight size={23} /></button><button className="about-button" onClick={() => setModal('about')} aria-label="关于游戏"><Info size={19} /></button></div>
             <p className="control-note"><Keyboard size={13} /> A D 换刃 · W 加速 · S 刹车 · SPACE 跳跃 · C 切换视角</p>
           </section>
+          <ChallengeSelector challenges={online.challenges} activeId={activeChallenge?.id ?? null} onSelect={selectChallenge} notice={challengeNotice} />
           <section className="scene-dock" aria-label="选择雪道">
             <div className="dock-heading"><span>选择雪道</span><small>SELECT YOUR SLOPE</small><b>{scene.index} / 06</b></div>
             <div className="scene-list">{SCENES.map((item, index) => <button key={item.id} className={`scene-card ${index === sceneIndex ? 'active' : ''}`} onClick={() => selectScene(index)} aria-pressed={index === sceneIndex} style={{ '--card-accent': item.colors.accent } as CSSProperties}><div className="scene-card__visual"><SceneArt scene={item} /><span className="scene-number">{item.index}</span>{index === sceneIndex && <span className="selected-check"><Check size={11} /></span>}</div><div className="scene-card__caption"><span>{item.name}</span><small>{item.english}</small></div></button>)}</div>
@@ -262,10 +332,11 @@ export default function Home() {
 
       {viewState === 'paused' && <section className="pause-layer" role="dialog" aria-modal="true" aria-label="暂停菜单"><div className="pause-card"><div className="eyebrow"><span>{scene.index}</span> TAKE A BREATH</div><Snowflake size={30} strokeWidth={1.2} /><h2>雪落无声</h2><p>滑行已暂停，风会在这里等你。</p><button data-testid="resume-button" className="start-button compact" onClick={togglePause}><span>继续滑行</span><Play size={19} /></button><button className="secondary-button" onClick={restart}><RotateCcw size={15} />重新开始</button><button className="text-button" onClick={returnToMenu}><ArrowLeft size={15} />返回封面</button></div></section>}
 
-      {(viewState === 'gameover' || viewState === 'victory') && <section className={`result-layer ${viewState}`} role="dialog" aria-modal="true" aria-label={viewState === 'victory' ? '挑战完成' : '滑行结束'}><div className="result-card"><div className="eyebrow"><span>{viewState === 'victory' ? 'FINISH' : 'RUN ENDED'}</span>{scene.english}</div><h2 data-testid="result-title">{viewState === 'victory' ? '循光抵达。' : '再听一次风。'}</h2><p>{hud.reason}</p>{hud.newBest && <div className="new-record"><Sparkles size={14} /> NEW PERSONAL BEST</div>}<div className="result-stats"><div><strong>{Math.floor(hud.distance)}</strong><span>距离 / m</span></div><div><strong>{Math.round(hud.score).toLocaleString('zh-CN')}</strong><span>得分</span></div><div><strong>{hud.gates}</strong><span>穿门</span></div></div><button data-testid="restart-button" className="start-button compact" onClick={restart}><span>再滑一次</span><RotateCcw size={18} /></button><button className="text-button" onClick={returnToMenu}><ArrowLeft size={15} />更换雪道</button></div></section>}
+      {(viewState === 'gameover' || viewState === 'victory') && <section className={`result-layer ${viewState}`} role="dialog" aria-modal="true" aria-label={viewState === 'victory' ? '挑战完成' : '滑行结束'}><div className="result-card"><div className="eyebrow"><span>{viewState === 'victory' ? 'FINISH' : 'RUN ENDED'}</span>{scene.english}</div><h2 data-testid="result-title">{viewState === 'victory' ? '循光抵达。' : '再听一次风。'}</h2><p>{hud.reason}</p>{hud.newBest && <div className="new-record"><Sparkles size={14} /> NEW PERSONAL BEST</div>}<div className={`run-submission ${submission?.pending ? 'pending' : ''}`} data-testid="run-submission" role="status">{submitting ? <><LoaderCircle className="spin" size={13} />正在同步本局成绩</> : submission?.message}</div><div className="result-stats"><div><strong>{Math.floor(hud.distance)}</strong><span>距离 / m</span></div><div><strong>{Math.round(hud.score).toLocaleString('zh-CN')}</strong><span>得分</span></div><div><strong>{hud.gates}</strong><span>穿门</span></div></div><button data-testid="restart-button" className="start-button compact" onClick={restart}><span>再滑一次</span><RotateCcw size={18} /></button><div className="result-links"><button className="text-button" onClick={returnToMenu}><ArrowLeft size={15} />更换雪道</button><button className="text-button" onClick={() => setModal('leaderboard')}><Trophy size={14} />查看排行榜</button></div></div></section>}
 
-      {modal && <section className="modal-layer" role="dialog" aria-modal="true" aria-label={modal === 'settings' ? '设置' : '关于'} onClick={() => setModal(null)}><div className="modal-card" onClick={(event) => event.stopPropagation()}><button className="modal-close icon-button" onClick={() => setModal(null)} aria-label="关闭"><X size={19} /></button>{modal === 'settings' ? <><div className="eyebrow"><span>01</span> PERSONALISE YOUR RIDE</div><h2>画面与声音</h2><div className="setting-row"><div><b>渲染质量</b><small>精细档启用环境光遮蔽；自动档动态调整分辨率</small></div><div className="quality-switch">{(['auto', 'high', 'low'] as Quality[]).map((item) => <button key={item} className={quality === item ? 'active' : ''} onClick={() => setQuality(item)}>{item === 'auto' ? '自动' : item === 'high' ? '精细' : '流畅'}</button>)}</div></div><div className="setting-row"><div><b>生成配乐</b><small>六场景独立音阶、风声与滑行反馈</small></div><button className={`sound-toggle ${muted ? '' : 'active'}`} onClick={toggleMute}>{muted ? <VolumeX size={18} /> : <Music2 size={18} />}{muted ? '已静音' : '播放中'}</button></div><div className="setting-row volume-row"><div><b>音乐音量</b><small>{Math.round(volume * 100)}%</small></div><input aria-label="音乐音量" type="range" min="0" max="1" step="0.01" value={volume} onChange={(event) => setVolume(Number(event.target.value))} /></div><div className="setting-row"><div><b>减少动态效果</b><small>减弱镜头震动与落雪速度</small></div><button className={`switch ${reducedMotion ? 'active' : ''}`} role="switch" aria-label="减少动态效果" aria-checked={reducedMotion} onClick={() => setReducedMotion(!reducedMotion)}><span /></button></div><div className="setting-row"><div><b>环境飘雪</b><small>关闭可进一步减少绘制开销</small></div><button className={`switch ${snowEnabled ? 'active' : ''}`} role="switch" aria-label="环境飘雪" aria-checked={snowEnabled} onClick={() => setSnowEnabled(!snowEnabled)}><span /></button></div></> : <><div className="eyebrow"><span>1.0</span> A COMPLETE RIDE</div><h2>循光而下。</h2><p className="about-lead">《雪境流光》是一款可无尽滑行、亦可挑战终点的支持第一／第三人称的 3D 单板游戏。十二项 Tripo／Blender 模型构成六个光影各异的世界。</p><div className="about-grid"><div><MountainSnow size={20} /><b>六个实时雪境</b><span>连续地形、真实模型与场景地标</span></div><div><Sparkles size={20} /><b>动作与路线</b><span>换刃、收板、刹车、跳台与近失误</span></div><div><Music2 size={20} /><b>原创生成声音</b><span>配乐、风声与动作音效实时合成</span></div><div><Smartphone size={20} /><b>双端触控</b><span>电脑键盘与手机横屏虚拟按键</span></div></div><p className="about-disclaimer">最佳里程仅保存在当前浏览器 localStorage，不会跨设备同步；清除浏览器数据会一并清除纪录。角色为静态模型，动作由程序化姿态与镜头反馈实现。</p><a className="repo-link" href="https://github.com/mengqi132/LumiSlope" target="_blank" rel="noreferrer"><Github size={17} /> mengqi132 / LumiSlope <ArrowUpRight size={16} /></a></>}</div></section>}
+      {modal && modal !== 'leaderboard' && <section className="modal-layer" role="dialog" aria-modal="true" aria-label={modal === 'settings' ? '设置' : '关于'} onClick={() => setModal(null)}><div className="modal-card" onClick={(event) => event.stopPropagation()}><button className="modal-close icon-button" onClick={() => setModal(null)} aria-label="关闭"><X size={19} /></button>{modal === 'settings' ? <><div className="eyebrow"><span>01</span> PERSONALISE YOUR RIDE</div><h2>画面与声音</h2><div className="setting-row"><div><b>渲染质量</b><small>精细档启用环境光遮蔽；自动档动态调整分辨率</small></div><div className="quality-switch">{(['auto', 'high', 'low'] as Quality[]).map((item) => <button key={item} className={quality === item ? 'active' : ''} onClick={() => setQuality(item)}>{item === 'auto' ? '自动' : item === 'high' ? '精细' : '流畅'}</button>)}</div></div><div className="setting-row"><div><b>生成配乐</b><small>六场景独立音阶、风声与滑行反馈</small></div><button className={`sound-toggle ${muted ? '' : 'active'}`} onClick={toggleMute}>{muted ? <VolumeX size={18} /> : <Music2 size={18} />}{muted ? '已静音' : '播放中'}</button></div><div className="setting-row volume-row"><div><b>音乐音量</b><small>{Math.round(volume * 100)}%</small></div><input aria-label="音乐音量" type="range" min="0" max="1" step="0.01" value={volume} onChange={(event) => setVolume(Number(event.target.value))} /></div><div className="setting-row"><div><b>减少动态效果</b><small>减弱镜头震动与落雪速度</small></div><button className={`switch ${reducedMotion ? 'active' : ''}`} role="switch" aria-label="减少动态效果" aria-checked={reducedMotion} onClick={() => setReducedMotion(!reducedMotion)}><span /></button></div><div className="setting-row"><div><b>环境飘雪</b><small>关闭可进一步减少绘制开销</small></div><button className={`switch ${snowEnabled ? 'active' : ''}`} role="switch" aria-label="环境飘雪" aria-checked={snowEnabled} onClick={() => setSnowEnabled(!snowEnabled)}><span /></button></div></> : <><div className="eyebrow"><span>1.0</span> A COMPLETE RIDE</div><h2>循光而下。</h2><p className="about-lead">《雪境流光》是一款可无尽滑行、亦可挑战终点的支持第一／第三人称的 3D 单板游戏。十二项 Tripo／Blender 模型构成六个光影各异的世界。</p><div className="about-grid"><div><MountainSnow size={20} /><b>六个实时雪境</b><span>连续地形、真实模型与场景地标</span></div><div><Sparkles size={20} /><b>动作与路线</b><span>换刃、收板、刹车、跳台与近失误</span></div><div><Music2 size={20} /><b>原创生成声音</b><span>配乐、风声与动作音效实时合成</span></div><div><Smartphone size={20} /><b>双端触控</b><span>电脑键盘与手机横屏虚拟按键</span></div></div><p className="about-disclaimer">最佳里程仅保存在当前浏览器 localStorage，不会跨设备同步；清除浏览器数据会一并清除纪录。角色为静态模型，动作由程序化姿态与镜头反馈实现。</p><a className="repo-link" href="https://github.com/mengqi132/LumiSlope" target="_blank" rel="noreferrer"><Github size={17} /> mengqi132 / LumiSlope <ArrowUpRight size={16} /></a></>}</div></section>}
 
+      {modal === 'leaderboard' && <LeaderboardDialog sceneId={scene.id} mode={mode} challenge={activeChallenge} onClose={() => setModal(null)} />}
       <div className={`scene-transition ${switching ? 'active' : ''}`}><span>{scene.english}</span></div>
       {!ready && !error && <div className="loading-layer"><div className="loading-logo"><MountainSnow size={35} strokeWidth={1.2} /><b>LUMISLOPE</b><span>雪境流光</span></div><div className="loading-line"><i style={{ width: `${Math.max(8, progress[0] / progress[1] * 100)}%` }} /></div><small>正在构建雪境 · {progress[0]} / {progress[1]} MODELS</small></div>}
       {error && <div className="error-layer"><MountainSnow size={32} /><h2>雪山暂时未能呈现</h2><p>{error}</p><button className="start-button compact" onClick={() => location.reload()}><span>重新载入</span><RotateCcw size={18} /></button></div>}

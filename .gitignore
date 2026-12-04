@@ -18,6 +18,13 @@ test-results
 # Build / self-check process artifacts
 verification-shots
 
+# Local backend runtime and test data
+.venv
+__pycache__
+.pytest_cache
+server/data
+server/.test-data
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

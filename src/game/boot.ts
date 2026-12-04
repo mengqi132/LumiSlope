@@ -5,6 +5,7 @@ import { AudioSystem } from './audio'
 import { AssetLibrary } from './assets'
 import { getScene, type GameMode, type Quality } from './scenes'
 import type { TouchControl } from './input'
+import type { RunConfig, RunResult, RunSetup } from './runs'
 
 interface GameCallbacks {
   onReady?: () => void
@@ -12,6 +13,8 @@ interface GameCallbacks {
   onProgress?: (loaded: number, total: number) => void
   onState?: (state: WorldState) => void
   onHud?: (snapshot: HudSnapshot) => void
+  onRunStart?: (config: RunConfig) => void
+  onRunFinish?: (config: RunConfig, result: RunResult) => void
 }
 
 interface Session {
@@ -39,6 +42,7 @@ declare global {
 let session: Session | null = null
 let selectedScene = 0
 let selectedMode: GameMode = 'endless'
+let selectedSetup: RunSetup | null = null
 let generation = 0
 
 export function startGame(canvas: HTMLCanvasElement, callbacks: GameCallbacks = {}) {
@@ -73,6 +77,8 @@ export function startGame(canvas: HTMLCanvasElement, callbacks: GameCallbacks = 
       onState: callbacks.onState,
       onHud: callbacks.onHud,
       onSound: (sound: SoundEvent) => audio.effect(sound),
+      onRunStart: callbacks.onRunStart,
+      onRunFinish: callbacks.onRunFinish,
     })
     world.setQuality('auto')
     let readySent = false
@@ -144,17 +150,19 @@ export const gameControls = {
     selectedMode = mode
     session?.audio.setMode(mode)
   },
-  start(mode: GameMode = selectedMode) {
+  start(mode: GameMode = selectedMode, setup: RunSetup | null = null) {
     selectedMode = mode
+    selectedSetup = setup
     session?.audio.setMode(mode)
-    session?.world.start(mode)
+    session?.world.start(mode, setup)
   },
-  restart() { session?.world.start(selectedMode) },
+  restart() { session?.world.start(selectedMode, selectedSetup) },
   returnToMenu() { session?.world.returnToMenu() },
   setPaused(paused: boolean) { session?.world.setPaused(paused) },
   setQuality(quality: Quality) { session?.world.setQuality(quality) },
   setReducedMotion(reduced: boolean) { session?.world.setReducedMotion(reduced) },
   setSnowEnabled(enabled: boolean) { session?.world.setSnowEnabled(enabled) },
+  setCloudBest(distance: number) { session?.world.setCloudBest(distance) },
   setTouch(control: TouchControl, active: boolean) { session?.world.setTouch(control, active) },
   touchJump() { session?.world.touchJump() },
   setCameraView(view: CameraView) { session?.world.setCameraView(view) },
